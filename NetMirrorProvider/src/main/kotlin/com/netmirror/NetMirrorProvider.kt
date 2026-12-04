@@ -1,0 +1,462 @@
+package com.netmirror
+
+import android.content.Context
+import com.fasterxml.jackson.databind.JsonNode
+import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.utils.*
+import com.netmirror.NetMirrorUtils.isPlaceholder
+import kotlinx.coroutines.*
+import okhttp3.Interceptor
+import java.util.Collections
+
+class NetMirrorProvider : MainAPI() {
+    companion object {
+        var context: Context? = null
+    }
+
+    override var mainUrl = NetMirrorApi.BASE
+    override var name = "NetMirror"
+    override val hasMainPage = true
+    override var lang = "hi"
+    override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
+
+    override val mainPage = mainPageOf(*NetMirrorSections.mainPage().toTypedArray())
+
+    // ---------------- Home ----------------
+
+    /** data = "h|<rail title>" | "m|<rail key>" | "t|<rail key>"; one rail per section, so one page only. */
+    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        if (page > 1) return newHomePageResponse(emptyList(), false)
+        return try {
+            val kind = request.data.substringBefore("|")
+            val ref = request.data.substringAfter("|")
+            val rail = NetMirrorApi.rails(kind).firstOrNull { rail ->
+                if (kind == "h") rail["title"]?.asText() == ref else rail["key"]?.asText() == ref
+            }
+            val items = rail?.get("cards")?.mapNotNull { it.toSearch() }.orEmpty()
+            newHomePageResponse(HomePageList(request.name, items), false)
+        } catch (_: Exception) {
+            newHomePageResponse(emptyList(), false)
+        }
+    }
+
+    // ---------------- Search ----------------
+
+    override suspend fun search(query: String): List<SearchResponse> =
+        search(query, 1)?.items.orEmpty()
+
+    /** NetMirror's own search first; the Aoneroom catalog search only when it finds nothing (same as the app). */
+    override suspend fun search(query: String, page: Int): SearchResponseList? {
+        if (query.isBlank() || page > 1) return newSearchResponseList(emptyList(), false)
+        val list = NetMirrorApi.search(query).mapNotNull { it.toSearch() }.distinctBy { it.url }
+        if (list.isNotEmpty()) return newSearchResponseList(list, false)
+        return try {
+            val data = AoneroomApi.search(query, page)
+            val items = data?.get("results")?.flatMap { r -> r["subjects"]?.mapNotNull { it.toSearch() } ?: emptyList() }
+                ?.distinctBy { it.url } ?: emptyList()
+            newSearchResponseList(items, false)
+        } catch (_: Exception) {
+            newSearchResponseList(emptyList(), false)
+        }
+    }
+
+    /** Card of the net78.cc rails/search/similar: subjectId + type ("movie"/"tv") + aoneroom poster. */
+    private fun JsonNode.toSearch(): SearchResponse? {
+        val id = this["subjectId"]?.asText() ?: return null
+        val title = this["title"]?.asText() ?: return null
+        return newMovieSearchResponse(title, id, if (this["type"]?.asText() == "tv") TvType.TvSeries else TvType.Movie) {
+            posterUrl = this@toSearch["poster"]?.asText()
+            year = this@toSearch["year"]?.asText()?.take(4)?.toIntOrNull()
+            score = Score.from10(this@toSearch["rating"]?.asText())
+        }
+    }
+
+    private fun tvType(subjectType: Int?) = when (subjectType) {
+        2, 7 -> TvType.TvSeries
+        else -> TvType.Movie
+    }
+
+    // ---------------- Details ----------------
+
+    override suspend fun load(url: String): LoadResponse {
+        val id = Regex("""subjectId=([^&]+)""").find(url)?.groupValues?.get(1) ?: url.substringAfterLast('/')
+        val data = AoneroomApi.subject(id) ?: throw ErrorLoadingException("No data")
+
+        val title = data["title"]?.asText() ?: throw ErrorLoadingException("No title")
+        val poster = data["cover"]?.get("url")?.asText()
+        val plot = data["description"]?.asText()
+        val year = data["releaseDate"]?.asText()?.take(4)?.toIntOrNull()
+        val rating = Score.from10(data["imdbRatingValue"]?.asText())
+        val minutes = NetMirrorUtils.durationMinutes(data["duration"]?.asText(), data["durationSeconds"]?.asInt())
+        val type = tvType(data["subjectType"]?.asInt())
+
+        val related = mutableSetOf(id)
+        data["dubs"]?.forEach { d -> d["subjectId"]?.asText()?.let { related.add(it) } }
+        val recs = recommendations(id, related)
+
+        // TMDB backdrop and title logo (same language rules as the Castle extension);
+        // the aoneroom cover stays as the fallback background
+        val (tmdbBackdrop, tmdbLogo) = NetMirrorTmdb.artwork(title, year, type != TvType.TvSeries)
+        val background = tmdbBackdrop ?: poster
+
+        if (type == TvType.TvSeries) {
+            val episodes = buildEpisodes(id)
+            return newTvSeriesLoadResponse(title, id, TvType.TvSeries, episodes) {
+                this.posterUrl = poster
+                this.backgroundPosterUrl = background
+                this.logoUrl = tmdbLogo
+                this.plot = plot
+                this.year = year
+                this.score = rating
+                this.duration = minutes
+                this.recommendations = recs
+            }
+        }
+        return newMovieLoadResponse(title, id, TvType.Movie, "$id|0|0") {
+            this.posterUrl = poster
+            this.backgroundPosterUrl = background
+            this.logoUrl = tmdbLogo
+            this.plot = plot
+            this.year = year
+            this.score = rating
+            this.duration = minutes
+            this.recommendations = recs
+        }
+    }
+
+    /** "More Like This" (net78.cc similar), without this title and its other audio versions. */
+    private suspend fun recommendations(id: String, exclude: Set<String>): List<SearchResponse> {
+        val out = LinkedHashMap<String, SearchResponse>()
+        NetMirrorApi.similar(id).forEach { card ->
+            val sid = card["subjectId"]?.asText() ?: return@forEach
+            if (sid in exclude || out.containsKey(sid)) return@forEach
+            card.toSearch()?.let { out[sid] = it }
+        }
+        return out.values.toList()
+    }
+
+    /**
+     * NetMirror gives season numbers and episode counts only - no episode titles,
+     * thumbnails or descriptions - so the episodes stay numbered, exactly like the app.
+     */
+    private suspend fun buildEpisodes(id: String): List<Episode> {
+        val seasons = AoneroomApi.seasonInfo(id)?.get("seasons")?.toList() ?: emptyList()
+        val episodes = mutableListOf<Episode>()
+        seasons.forEach { s ->
+            val se = s["se"]?.asInt() ?: 1
+            for (ep in 1..(s["maxEp"]?.asInt() ?: 0)) {
+                episodes.add(newEpisode("$id|$se|$ep") {
+                    this.name = "Episode $ep"
+                    this.season = se
+                    this.episode = ep
+                })
+            }
+        }
+        if (episodes.isEmpty()) episodes.add(newEpisode("$id|1|1") { name = "Episode 1"; season = 1; episode = 1 })
+        return episodes
+    }
+
+    // ---------------- Links ----------------
+
+    override suspend fun loadLinks(
+        data: String,
+        isCasting: Boolean,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val parts = data.split("|")
+        val id = parts[0].let { p -> Regex("""subjectId=([^&]+)""").find(p)?.groupValues?.get(1) ?: p.substringAfterLast('/') }
+        val season = parts.getOrNull(1)?.toIntOrNull() ?: 0
+        val episode = parts.getOrNull(2)?.toIntOrNull() ?: 0
+
+        val main = AoneroomApi.subject(id)
+        val rawTitle = main?.get("title")?.asText()
+        fun label(d: JsonNode) = NetMirrorUtils.languageName(
+            d["lanName"]?.asText(), d["lanCode"]?.asText(), d["original"]?.asBoolean() == true, rawTitle
+        )
+
+        // App sources: the subject itself + its dubs, names as the JSON has them
+        val appSources = LinkedHashMap<String, String>()
+        main?.get("dubs")?.forEach { d -> d["subjectId"]?.asText()?.let { appSources.putIfAbsent(it, label(d)) } }
+        if (!appSources.containsKey(id)) {
+            val own = NetMirrorUtils.bracketLanguage(rawTitle) ?: "Original"
+            val ordered = LinkedHashMap<String, String>().apply { put(id, own); putAll(appSources) }
+            appSources.clear(); appSources.putAll(ordered)
+        }
+
+        val seenLinks = Collections.synchronizedSet(mutableSetOf<String>())
+        val seenSubs = Collections.synchronizedSet(mutableSetOf<String>())
+        var found = false
+
+        /** Same file can come from bcdn and bcdnxw: key on the path only. */
+        fun fileKey(url: String) = url.substringBefore("?").substringAfter("hakunaymatata.com").substringAfter("aoneroom.com")
+
+        suspend fun sendSubs(list: JsonNode?) {
+            list?.forEach { c ->
+                val url = c["url"]?.asText() ?: return@forEach
+                if (!seenSubs.add(url.substringBefore("?"))) return@forEach
+                val lang = c["lanName"]?.asText() ?: c["language"]?.asText() ?: c["lan"]?.asText() ?: "Unknown"
+                subtitleCallback.invoke(newSubtitleFile(lang, url))
+            }
+        }
+
+        val gotLinks = Collections.synchronizedSet(mutableSetOf<String>()) // subjectIds the app/TV API gave links for
+
+        // ---------- Method 1: app API ----------
+        suspend fun appLinks(sid: String, language: String) {
+            /** MP4 keeps the plain name; DASH/HLS get a format suffix so they are visible as such. */
+            fun linkLabel(type: ExtractorLinkType?) = when (type) {
+                ExtractorLinkType.DASH -> "$name $language DASH"
+                ExtractorLinkType.M3U8 -> "$name $language HLS"
+                else -> "$name $language"
+            }
+            suspend fun send(url: String, quality: Int?, type: ExtractorLinkType?, cookie: String? = null) {
+                if (!seenLinks.add("$language|${fileKey(url)}")) return
+                found = true
+                gotLinks.add(sid)
+                callback.invoke(newExtractorLink(name, linkLabel(type), url, type) {
+                    // CDN: no Referer (429) and a non-browser User-Agent (browser UA gives 428)
+                    this.headers = buildMap {
+                        put("User-Agent", APP_USER_AGENT)
+                        if (!cookie.isNullOrBlank()) put("Cookie", cookie)
+                    }
+                    if (quality != null && quality > 0) this.quality = quality
+                })
+            }
+            val resourceIds = Collections.synchronizedList(mutableListOf<String>())
+
+            // 1) play-info streams (MP4 / HLS / DASH with signed cookie)
+            val play = AoneroomApi.playInfo(sid, season, episode)
+            play?.get("streams")?.forEach { s ->
+                val url = s["url"]?.asText()
+                if (isPlaceholder(url, s["duration"]?.asInt())) return@forEach
+                val q = s["resolutions"]?.asText()?.split(",")?.mapNotNull { it.trim().toIntOrNull() }?.maxOrNull()
+                send(url!!, q, linkType(url, s["format"]?.asText()), s["signCookie"]?.asText())
+                s["id"]?.asText()?.let { sendSubs(AoneroomApi.streamCaptions(sid, it)?.get("extCaptions")) }
+            }
+
+            // 2) Movies: resourceDetectors in subject detail
+            if (season == 0) {
+                val detail = if (sid == id) main else AoneroomApi.subject(sid)
+                detail?.get("resourceDetectors")?.forEach { det ->
+                    sendSubs(det["extCaptions"])
+                    det["resolutionList"]?.toList()?.amap { r ->
+                        val rid = r["resourceId"]?.asText()
+                        rid?.let { resourceIds.add(it) }
+                        val res = r["resolution"]?.asInt()
+                        val link = r["resourceLink"]?.asText()
+                        val real = if (!isPlaceholder(link)) link else rid?.let { realLink(sid, it) }
+                        real?.let { send(it, res, linkType(it, null)) }
+                    }
+                }
+            }
+
+            // 3) Series (and movies with no detector): resource list + resource-position
+            if (season > 0 || resourceIds.isEmpty()) {
+                findResources(sid, season, episode).amap { r ->
+                    val rid = r["resourceId"]?.asText() ?: return@amap
+                    resourceIds.add(rid)
+                    sendSubs(r["extCaptions"])
+                    val link = r["resourceLink"]?.asText()
+                    val real = if (!isPlaceholder(link)) link else realLink(sid, rid)
+                    real?.let { send(it, r["resolution"]?.asInt(), linkType(it, null)) }
+                }
+            }
+
+            // 4) External subtitles
+            resourceIds.firstOrNull()?.let { rid ->
+                sendSubs(AoneroomApi.extCaptions(sid, rid, episode)?.get("extCaptions"))
+            }
+        }
+
+        suspend fun tryApp(sid: String, language: String) = appLinks(sid, language)
+
+        // ---------- TV API (Aoneroom TV): DASH, HLS, then its MP4 (another server, kept even if the same file) ----------
+        suspend fun tvLinks(sid: String, language: String, tv: JsonNode?) {
+            if (tv == null) return
+            fun q(s: JsonNode) = s["resolution"]?.asText()?.filter { it.isDigit() }?.toIntOrNull()?.takeIf { it > 0 }
+                ?: s["resolutions"]?.asText()?.split(",")?.mapNotNull { it.trim().toIntOrNull() }?.maxOrNull()
+            suspend fun send(url: String, label: String, type: ExtractorLinkType, quality: Int?, cookie: String?) {
+                if (!seenLinks.add("tv|$language|${fileKey(url)}")) return
+                found = true
+                gotLinks.add(sid)
+                callback.invoke(newExtractorLink(name, label, url, type) {
+                    this.headers = buildMap {
+                        put("User-Agent", AoneroomTv.UA)
+                        if (!cookie.isNullOrBlank()) put("Cookie", cookie)
+                    }
+                    if (quality != null) this.quality = quality
+                })
+            }
+            val streams = tv["streams"]?.toList() ?: emptyList()
+            fun isHls(s: JsonNode) = s["format"]?.asText().equals("HLS", true) || s["url"]?.asText()?.contains(".m3u8") == true
+            // 1) DASH
+            streams.filter { !isHls(it) && (it["format"]?.asText().equals("DASH", true) || it["url"]?.asText()?.contains(".mpd") == true) }
+                .forEach { s ->
+                    val url = s["url"]?.asText() ?: return@forEach
+                    send(url, "$name TV $language DASH", ExtractorLinkType.DASH, q(s), s["signCookie"]?.asText())
+                }
+            // 2) HLS (highest first)
+            streams.filter { isHls(it) }.sortedByDescending { q(it) ?: 0 }.forEach { s ->
+                val url = s["url"]?.asText() ?: return@forEach
+                send(url, "$name TV $language HLS", ExtractorLinkType.M3U8, q(s), s["signCookie"]?.asText())
+            }
+            // 3) MP4 from the TV server (bcdnt)
+            tv["resources"]?.forEach { r ->
+                val url = r["url"]?.asText()?.takeIf { it.startsWith("http") } ?: return@forEach
+                if (isPlaceholder(url)) return@forEach
+                send(url, "$name TV $language", ExtractorLinkType.VIDEO, q(r), null)
+            }
+        }
+
+        /** One language: every link from the app API and the TV API. No source is skipped. */
+        suspend fun languageLinks(sid: String, language: String): Unit = coroutineScope {
+            val tvJob = async { runCatching { AoneroomTv.playInfo(sid, season, episode) }.getOrNull() }
+            tryApp(sid, language)
+            tvLinks(sid, language, tvJob.await())
+            Unit
+        }
+
+        appSources.entries.toList().amap { (sid, language) -> languageLinks(sid, language) }
+
+        // Website = backup only: used just when the app and TV APIs gave no link at all.
+        // Then its dubs list is used (hidden dubs tried via the app API first), and its own links last.
+        if (gotLinks.isNotEmpty()) return true
+
+        // Website detail: gives each language's detailPath (needed for DASH) and the full dubs list
+        val webMain = AoneroomWeb.subject(id)
+        val webReferer = AoneroomWeb.referer()
+        val webPaths = mutableMapOf<String, String>()
+        webMain?.get("detailPath")?.asText()?.let { webPaths[id] = it }
+        webMain?.get("dubs")?.forEach { d ->
+            val sid = d["subjectId"]?.asText() ?: return@forEach
+            d["detailPath"]?.asText()?.let { webPaths.putIfAbsent(sid, it) }
+        }
+
+        // Website DASH (.mpd, hevc) — backup only
+        suspend fun dashLinks(sid: String, language: String) {
+            val path = webPaths[sid] ?: return
+            AoneroomWeb.dash(sid, path, season, episode, webReferer).forEach { d ->
+                val url = d["url"]?.asText()?.takeIf { it.startsWith("http") } ?: return@forEach
+                if (!seenLinks.add("$language|${fileKey(url)}")) return@forEach
+                val cookie = d["signCookie"]?.asText().orEmpty()
+                val q = d["resolutions"]?.asText()?.split(",")?.mapNotNull { it.trim().toIntOrNull() }?.maxOrNull()
+                found = true
+                callback.invoke(newExtractorLink(name, "$name Web $language DASH", url, ExtractorLinkType.DASH) {
+                    this.headers = buildMap {
+                        put("User-Agent", BROWSER_UA)
+                        // sbcdnw only accepts the moviebox sites as Referer (others give 429)
+                        put("Referer", "https://movie-box.co/")
+                        put("Accept", "*/*")
+                        if (cookie.isNotBlank()) {
+                            put("Cookie", cookie)
+                            put("X-MB-Token", cookie)
+                        }
+                    }
+                    if (q != null && q > 0) this.quality = q
+                })
+            }
+        }
+
+        // Website play/download links — backup only
+        suspend fun webLinks(sid: String, detailPath: String, language: String) {
+            AoneroomWeb.media(sid, detailPath, season, episode).forEach { data ->
+                sendSubs(data["captions"])
+                val items = listOf("streams", "hls", "dash", "downloads").flatMap { data[it]?.toList() ?: emptyList() }
+                items.forEach { s ->
+                    val url = s["url"]?.asText()?.takeIf { it.startsWith("http") } ?: return@forEach
+                    if (isPlaceholder(url, s["duration"]?.asInt())) return@forEach
+                    if (!seenLinks.add("$language|${fileKey(url)}")) return@forEach
+                    val type = linkType(url, s["format"]?.asText())
+                    val suffix = when (type) {
+                        ExtractorLinkType.DASH -> " DASH"
+                        ExtractorLinkType.M3U8 -> " HLS"
+                        else -> ""
+                    }
+                    val q = s["resolution"]?.asInt()?.takeIf { it > 0 }
+                        ?: s["resolutions"]?.asText()?.split(",")?.mapNotNull { it.trim().toIntOrNull() }?.maxOrNull()
+                    found = true
+                    callback.invoke(newExtractorLink(name, "$name Web $language$suffix", url, type) {
+                        // Website CDN (bcdnxw) plays only with the site: browser UA + site Referer
+                        this.headers = buildMap {
+                            put("User-Agent", BROWSER_UA)
+                            put("Referer", webReferer)
+                            put("Origin", webReferer.trimEnd('/'))
+                            s["signCookie"]?.asText()?.takeIf { it.isNotBlank() }?.let { put("Cookie", it) }
+                        }
+                        if (q != null) this.quality = q
+                    })
+                }
+            }
+        }
+
+        val webSources = LinkedHashMap<String, Pair<String, String>>() // sid -> (detailPath, language)
+        webMain?.get("dubs")?.forEach { d ->
+            val sid = d["subjectId"]?.asText() ?: return@forEach
+            val path = d["detailPath"]?.asText() ?: return@forEach
+            webSources.putIfAbsent(sid, path to (appSources[sid] ?: label(d)))
+        }
+        if (!webSources.containsKey(id)) webMain?.get("detailPath")?.asText()?.let { path ->
+            webSources[id] = path to (appSources[id] ?: NetMirrorUtils.bracketLanguage(rawTitle) ?: "Original")
+        }
+        webSources.entries.toList().amap { (sid, v) ->
+            val (path, language) = v
+            if (!appSources.containsKey(sid)) languageLinks(sid, language)
+            if (sid !in gotLinks) {
+                webLinks(sid, path, language)
+                dashLinks(sid, language)
+            }
+        }
+        return found
+    }
+
+    private fun linkType(url: String, format: String?): ExtractorLinkType? = when {
+        url.contains(".mpd", true) || format.equals("DASH", true) -> ExtractorLinkType.DASH
+        url.contains(".m3u8", true) || format.equals("HLS", true) -> ExtractorLinkType.M3U8
+        url.contains(".mp4", true) || url.contains(".mkv", true) -> ExtractorLinkType.VIDEO
+        else -> INFER_TYPE
+    }
+
+    /** Anti-piracy bypass: resource-position returns the real signed mp4. */
+    private suspend fun realLink(sid: String, resourceId: String): String? =
+        AoneroomApi.resourcePosition(sid, resourceId)?.get("list")?.firstOrNull()?.get("resourceLink")?.asText()
+            ?.takeIf { !isPlaceholder(it) }
+
+    /** One resource per resolution for this episode. The list ignores "se" and orders every season together. */
+    private suspend fun findResources(sid: String, season: Int, episode: Int): List<JsonNode> {
+        val seasons = AoneroomApi.seasonInfo(sid)?.get("seasons")?.toList() ?: emptyList()
+        val resolutions = seasons.flatMap { s -> s["resolutions"]?.mapNotNull { it["resolution"]?.asInt() } ?: emptyList() }
+            .toSet().ifEmpty { setOf(360, 480, 720, 1080) }
+        fun matches(r: JsonNode, res: Int) = r["resolution"]?.asInt() == res &&
+                (season == 0 || (r["se"]?.asInt() == season && r["ep"]?.asInt() == episode))
+
+        return resolutions.toList().amap { res ->
+            var index = 0
+            seasons.forEach { s ->
+                if ((s["se"]?.asInt() ?: 0) < season)
+                    index += s["resolutions"]?.firstOrNull { it["resolution"]?.asInt() == res }?.get("epNum")?.asInt() ?: 0
+            }
+            index += episode.coerceAtLeast(1)
+            AoneroomApi.resourceList(sid, season, episode, index, 1, res)?.get("list")?.firstOrNull()
+                ?.takeIf { matches(it, res) }?.let { return@amap it }
+            for (page in 1..30) {
+                val list = AoneroomApi.resourceList(sid, season, episode, page, 20, res)?.get("list") ?: break
+                list.firstOrNull { matches(it, res) }?.let { return@amap it }
+                if (list.size() < 20) break
+            }
+            null
+        }.filterNotNull()
+    }
+
+    /**
+     * MP4 on the CDN comes with an unquoted Content-Disposition filename; a title with a comma makes Cronet fail
+     * (ERR_RESPONSE_HEADERS_MULTIPLE_CONTENT_DISPOSITION -> 2001). An interceptor makes CloudStream use OkHttp
+     * for these links, and the header is dropped. DASH/HLS stay on Cronet.
+     */
+    override fun getVideoInterceptor(extractorLink: ExtractorLink): Interceptor? {
+        if (extractorLink.type != ExtractorLinkType.VIDEO || !extractorLink.url.contains("hakunaymatata.com")) return null
+        return Interceptor { chain ->
+            chain.proceed(chain.request()).newBuilder().removeHeader("Content-Disposition").build()
+        }
+    }
+}
