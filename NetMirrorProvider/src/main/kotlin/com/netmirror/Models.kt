@@ -59,14 +59,14 @@ object NetMirrorApi {
 
     /** Native search: {results: cards}. */
     suspend fun search(query: String): List<JsonNode> = try {
-        mapper.readTree(app.get("$BASE/api/native/search?q=${Uri.encode(query)}", headers = headers).text)
-            ["results"]?.toList() ?: emptyList()
+        val root = mapper.readTree(app.get("$BASE/api/native/search?q=${Uri.encode(query)}", headers = headers).text)
+        root["results"]?.toList() ?: emptyList()
     } catch (_: Exception) { emptyList() }
 
     /** "More Like This" cards for one title. */
     suspend fun similar(id: String): List<JsonNode> = try {
-        mapper.readTree(app.get("$BASE/api/native/similar?id=$id", headers = headers).text)
-            ["cards"]?.toList() ?: emptyList()
+        val root = mapper.readTree(app.get("$BASE/api/native/similar?id=$id", headers = headers).text)
+        root["cards"]?.toList() ?: emptyList()
     } catch (_: Exception) { emptyList() }
 }
 
