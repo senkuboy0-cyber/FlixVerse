@@ -86,5 +86,26 @@
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/MovieBoxProvider/icon.png",
         "apiVersion": 1,
         "fileHash": "sha256-e6bc424d7c76ba8e98ce3d975d1a1393b57ac778a2bb83d5c5f981e2d6e88965"
+    },
+    {
+        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/NetMirrorProvider.cs3",
+        "status": 1,
+        "version": 1,
+        "name": "NetMirrorProvider",
+        "internalName": "NetMirrorProvider",
+        "authors": [
+            "senkuboy0-cyber"
+        ],
+        "description": "NetMirror Movies and Series (multi-audio)",
+        "fileSize": 112572,
+        "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
+        "language": "hi",
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/NetMirrorProvider/icon.png",
+        "apiVersion": 1,
+        "fileHash": "sha256-5514378fda8048df9506b28e07980c2fc518b607b222b4700f9ff9130f4b136d"
     }
 ]
