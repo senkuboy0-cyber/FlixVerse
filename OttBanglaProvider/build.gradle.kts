@@ -1,5 +1,5 @@
 // use an integer for version numbers
-version = 3
+version = 4
 
 android {
     // Root build sets namespace "com.anime"; override so resources are looked up under com.ottbangla
