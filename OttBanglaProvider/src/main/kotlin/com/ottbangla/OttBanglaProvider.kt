@@ -1,30 +1,40 @@
-package com.screenix
+package com.ottbangla
 
 import com.fasterxml.jackson.databind.JsonNode
 import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.utils.*
 import okhttp3.Interceptor
+import java.net.URLEncoder
 
 /**
- * Screenix provider for CloudStream (reverse engineered from the Screenix Android app).
+ * OttBangla provider for CloudStream.
  *
- * Home categories: Movies (movies?page=N), Series (tvseries?page=N) and seven genre
- * sections (content_by_genre_id?id=N&page=N). Every section is paginated: the API
- * returns 24 items per page and an empty array after the last page, so infinite
- * scroll keeps loading while scrolling down.
+ * Home sections: Movies, Series and seven genre categories. Every section is
+ * paginated with 24 items per page; an empty page means the end, so infinite
+ * scroll keeps loading while scrolling.
  *
- * The details page intentionally keeps only title, poster, description, year,
- * duration and the "You may also like" recommendations, matching the app detail
- * screen; trailer, cast, writer and director are not included.
+ * Details pages show title, poster, background, description, year, duration
+ * and the "You may also like" recommendations. Trailer, cast, writer and
+ * director are not included.
  */
-class ScreenixProvider : MainAPI() {
-    override var mainUrl = ScreenixApi.SITE
-    override var name = "Screenix"
+class OttBanglaProvider : MainAPI() {
+    override var mainUrl = "https://ottbangla.top"
+    override var name = "OttBangla"
     override var lang = "bn"
     override val hasMainPage = true
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
 
-    /** Genre sections in the order requested, name to genre id. */
+    private val api = "$mainUrl/rest-api/v130/"
+    private val apiKey = "ott5\$%\$ff-*)( piry ."
+
+    private val headers = mapOf(
+        "API-KEY" to apiKey,
+        "User-Agent" to "okhttp/4.9.0",
+        "Accept" to "application/json",
+    )
+
+    /** Genre sections in the requested order: display name to genre id. */
     private val genres = listOf(
         "Bangla Dubbed Movie" to "1",
         "Bengali Movies" to "3",
@@ -41,22 +51,61 @@ class ScreenixProvider : MainAPI() {
         *genres.map { (genreName, genreId) -> "genre/$genreId" to genreName }.toTypedArray(),
     )
 
-    // ---------------- Home ----------------
-    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val items = when {
-            request.data == "movies" -> ScreenixApi.movies(page)
-            request.data == "tvseries" -> ScreenixApi.tvseries(page)
-            else -> ScreenixApi.byGenre(request.data.removePrefix("genre/"), page)
-        }?.mapNotNull { it.toSearch() } ?: emptyList()
+    // ---------------- API ----------------
 
-        // An out-of-range page answers with an empty list, so a non-empty page
-        // means scrolling can continue with the next one.
+    private suspend fun get(path: String): JsonNode? = runCatching {
+        val res = app.get(api + path, headers = headers)
+        if (res.code != 200) return@runCatching null
+        mapper.readTree(res.text)
+    }.getOrNull()
+
+    private suspend fun catalog(section: String, page: Int): List<JsonNode> {
+        val path = when {
+            section == "movies" -> "movies?page=$page"
+            section == "tvseries" -> "tvseries?page=$page"
+            else -> "content_by_genre_id?id=${section.removePrefix("genre/")}&page=$page"
+        }
+        return get(path)?.toList() ?: emptyList()
+    }
+
+    /** type is "movie" or "tvseries"; returns the full details object. */
+    private suspend fun singleDetails(type: String, id: String): JsonNode? =
+        get("single_details?type=$type&id=$id")
+
+    // ---------------- URL helpers ----------------
+
+    /**
+     * Card and episode URLs are absolute "$mainUrl/movie/123"-style links so the
+     * app never rewrites them, and [load]/[loadLinks] parse the id from the end.
+     */
+    private fun itemUrl(isSeries: Boolean, id: String): String =
+        "$mainUrl/${if (isSeries) "tvseries" else "movie"}/$id"
+
+    private fun episodeUrl(seriesId: String, seasonId: String, episodeId: String): String =
+        "$mainUrl/episode/$seriesId/$seasonId/$episodeId"
+
+    /** "https://site/movie/123" -> ("movie", "123"); also tolerates bare "movie/123". */
+    private fun parseItemUrl(url: String): Pair<String, String> {
+        val clean = url.removePrefix("$mainUrl/").substringAfter("://", url.substringAfter("://"))
+        val kind = clean.substringBefore('/')
+        val id = clean.substringAfter('/').substringBefore('/')
+        return kind to id
+    }
+
+    private fun numberIn(label: String): Int? =
+        Regex("""(\d+)""").find(label)?.groupValues?.get(1)?.toIntOrNull()
+
+    // ---------------- Home ----------------
+
+    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        val items = catalog(request.data, page).mapNotNull { it.toSearch() }
         return newHomePageResponse(HomePageList(request.name, items), items.isNotEmpty())
     }
 
     // ---------------- Search ----------------
+
     override suspend fun search(query: String, page: Int): SearchResponseList {
-        val data = ScreenixApi.search(query, page)
+        val data = get("search?q=${URLEncoder.encode(query, "UTF-8")}&page=$page&type=movieserieslive")
         val items = listOf("movie", "tvseries")
             .flatMap { key -> data?.get(key)?.toList() ?: emptyList() }
             .mapNotNull { it.toSearch() }
@@ -64,25 +113,22 @@ class ScreenixProvider : MainAPI() {
         return newSearchResponseList(items, items.isNotEmpty())
     }
 
-    /** Catalog item (movies, tvseries, genre, related, search lists share this shape). */
+    /** Catalog card: the API "thumbnail_url" is the portrait poster, "poster_url" the wide backdrop. */
     private fun JsonNode.toSearch(): SearchResponse? {
         val id = this["videos_id"]?.asText() ?: return null
         val title = this["title"]?.asText()?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         val isSeries = this["is_tvseries"]?.asText() == "1"
-        val type = if (isSeries) TvType.TvSeries else TvType.Movie
-        val url = "${if (isSeries) "tvseries" else "movie"}/$id"
-        val poster = this["poster_url"]?.asText()?.takeIf { it.isNotBlank() }
-            ?: this["thumbnail_url"]?.asText()?.takeIf { it.isNotBlank() }
+        val poster = this["thumbnail_url"]?.asText()?.takeIf { it.isNotBlank() }
         val year = this["release"]?.asText()?.take(4)?.toIntOrNull()
         val quality = getQualityFromString(this["video_quality"]?.asText())
         return if (isSeries) {
-            newTvSeriesSearchResponse(title, url, type) {
+            newTvSeriesSearchResponse(title, itemUrl(true, id), TvType.TvSeries) {
                 this.posterUrl = poster
                 this.year = year
                 this.quality = quality
             }
         } else {
-            newMovieSearchResponse(title, url, type) {
+            newMovieSearchResponse(title, itemUrl(false, id), TvType.Movie) {
                 this.posterUrl = poster
                 this.year = year
                 this.quality = quality
@@ -91,16 +137,17 @@ class ScreenixProvider : MainAPI() {
     }
 
     // ---------------- Details ----------------
+
     override suspend fun load(url: String): LoadResponse {
-        val type = url.substringBefore('/')
-        val id = url.substringAfter('/')
-        val data = ScreenixApi.singleDetails(type, id)
-            ?: throw ErrorLoadingException("No data from the API")
+        val (type, id) = parseItemUrl(url)
+        if (id.isBlank()) throw ErrorLoadingException("No id in url")
+        val data = singleDetails(type, id) ?: throw ErrorLoadingException("No data from the API")
 
         val title = data["title"]?.asText()?.trim()?.takeIf { it.isNotEmpty() }
             ?: throw ErrorLoadingException("No title")
-        val poster = data["poster_url"]?.asText()?.takeIf { it.isNotBlank() }
-            ?: data["thumbnail_url"]?.asText()?.takeIf { it.isNotBlank() }
+        val poster = data["thumbnail_url"]?.asText()?.takeIf { it.isNotBlank() }
+            ?: data["poster_url"]?.asText()?.takeIf { it.isNotBlank() }
+        val background = data["poster_url"]?.asText()?.takeIf { it.isNotBlank() } ?: poster
         val plot = data["description"]?.asText()?.takeIf { it.isNotBlank() }
         val year = data["release"]?.asText()?.take(4)?.toIntOrNull()
         val duration = data["runtime"]?.asText()?.filter { it.isDigit() }?.takeIf { it.isNotEmpty() }?.toIntOrNull()
@@ -114,13 +161,12 @@ class ScreenixProvider : MainAPI() {
             val episodes = mutableListOf<Episode>()
             data["season"]?.forEachIndexed { seasonIndex, season ->
                 val seasonId = season["seasons_id"]?.asText() ?: return@forEachIndexed
-                val seasonNumber = season["seasons_name"]?.asText()
-                    ?.let { numberIn(it) } ?: (seasonIndex + 1)
+                val seasonNumber = season["seasons_name"]?.asText()?.let { numberIn(it) } ?: (seasonIndex + 1)
                 season["episodes"]?.forEachIndexed { episodeIndex, episode ->
                     val episodeId = episode["episodes_id"]?.asText() ?: return@forEachIndexed
                     val episodeName = episode["episodes_name"]?.asText()
                     val episodeNumber = episodeName?.let { numberIn(it) } ?: (episodeIndex + 1)
-                    episodes.add(newEpisode("tvseries/$id/$seasonId/$episodeId") {
+                    episodes.add(newEpisode(episodeUrl(id, seasonId, episodeId)) {
                         this.name = episodeName ?: "Episode $episodeNumber"
                         this.season = seasonNumber
                         this.episode = episodeNumber
@@ -129,7 +175,7 @@ class ScreenixProvider : MainAPI() {
                 }
             }
             if (episodes.isEmpty()) {
-                episodes.add(newEpisode("tvseries/$id/0/0") {
+                episodes.add(newEpisode(episodeUrl(id, "0", "0")) {
                     this.name = "Episode 1"
                     this.season = 1
                     this.episode = 1
@@ -137,6 +183,7 @@ class ScreenixProvider : MainAPI() {
             }
             return newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
                 this.posterUrl = poster
+                this.backgroundPosterUrl = background
                 this.plot = plot
                 this.year = year
                 this.duration = duration
@@ -144,8 +191,9 @@ class ScreenixProvider : MainAPI() {
             }
         }
 
-        return newMovieLoadResponse(title, url, TvType.Movie, "movie/$id") {
+        return newMovieLoadResponse(title, url, TvType.Movie, itemUrl(false, id)) {
             this.posterUrl = poster
+            this.backgroundPosterUrl = background
             this.plot = plot
             this.year = year
             this.duration = duration
@@ -153,21 +201,17 @@ class ScreenixProvider : MainAPI() {
         }
     }
 
-    /** First number in a label like "Season 05" or "Episode-8". */
-    private fun numberIn(label: String): Int? =
-        Regex("""(\d+)""").find(label)?.groupValues?.get(1)?.toIntOrNull()
-
     // ---------------- Links ----------------
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val parts = data.split("/")
         var found = false
 
-        suspend fun sendSubtitles(list: JsonNode?) {
+        fun sendSubtitles(list: JsonNode?) {
             list?.forEach { sub ->
                 val url = sub["url"]?.asText()?.takeIf { it.startsWith("http") } ?: return@forEach
                 val language = sub["language"]?.asText()
@@ -178,7 +222,7 @@ class ScreenixProvider : MainAPI() {
             }
         }
 
-        suspend fun send(url: String?, label: String, fileType: String?) {
+        fun send(url: String?, label: String, fileType: String?) {
             if (!url.isNullOrEmpty() && url.startsWith("http")) {
                 found = true
                 callback.invoke(
@@ -189,30 +233,31 @@ class ScreenixProvider : MainAPI() {
             }
         }
 
-        when (parts.firstOrNull()) {
-            "movie" -> {
-                val details = ScreenixApi.singleDetails("movie", parts.getOrNull(1) ?: return false)
-                    ?: return false
+        when {
+            data.startsWith("$mainUrl/episode/") -> {
+                // episode/<seriesId>/<seasonId>/<episodeId>
+                val parts = data.removePrefix("$mainUrl/").split("/")
+                val details = singleDetails("tvseries", parts.getOrNull(1) ?: return false) ?: return false
+                val season = details["season"]?.toList()
+                    ?.firstOrNull { it["seasons_id"]?.asText() == parts.getOrNull(2) }
+                val episode = season?.get("episodes")?.toList()
+                    ?.firstOrNull { it["episodes_id"]?.asText() == parts.getOrNull(3) }
+                if (episode != null) {
+                    val label = episode["episodes_name"]?.asText()?.takeIf { it.isNotBlank() } ?: name
+                    send(episode["file_url"]?.asText(), label, episode["file_type"]?.asText())
+                    sendSubtitles(episode["subtitle"])
+                }
+            }
+
+            else -> {
+                val (type, id) = parseItemUrl(data)
+                if (id.isBlank()) return false
+                val details = singleDetails(type, id) ?: return false
                 details["videos"]?.forEach { server ->
                     val label = server["label"]?.asText() ?: name
                     send(server["file_url"]?.asText(), label, server["file_type"]?.asText())
                     sendSubtitles(server["subtitle"])
                 }
-            }
-
-            "tvseries" -> {
-                val details = ScreenixApi.singleDetails("tvseries", parts.getOrNull(1) ?: return false)
-                    ?: return false
-                val seasonId = parts.getOrNull(2)
-                val episodeId = parts.getOrNull(3)
-                val seasons = details["season"]?.toList() ?: return false
-                val season = seasons.firstOrNull { it["seasons_id"]?.asText() == seasonId } ?: seasons.firstOrNull()
-                val episodes = season?.get("episodes")?.toList() ?: return false
-                val episode = episodes.firstOrNull { it["episodes_id"]?.asText() == episodeId }
-                    ?: episodes.firstOrNull() ?: return false
-                val label = episode["episodes_name"]?.asText()?.takeIf { it.isNotBlank() } ?: name
-                send(episode["file_url"]?.asText(), label, episode["file_type"]?.asText())
-                sendSubtitles(episode["subtitle"])
             }
         }
         return found
@@ -224,7 +269,7 @@ class ScreenixProvider : MainAPI() {
         else -> ExtractorLinkType.VIDEO
     }
 
-    /** The server names carry the resolution, for example "...&q=720one". */
+    /** Server names carry the resolution, for example "...&q=720one". */
     private fun qualityIn(url: String): Int =
         Regex("""(2160|1440|1080|720|480|360)""").find(url)?.groupValues?.get(1)?.toIntOrNull()
             ?: Qualities.Unknown.value
@@ -240,5 +285,9 @@ class ScreenixProvider : MainAPI() {
         return Interceptor { chain ->
             chain.proceed(chain.request()).newBuilder().removeHeader("Content-Disposition").build()
         }
+    }
+
+    companion object {
+        private val mapper by lazy { com.fasterxml.jackson.module.kotlin.jacksonObjectMapper() }
     }
 }
