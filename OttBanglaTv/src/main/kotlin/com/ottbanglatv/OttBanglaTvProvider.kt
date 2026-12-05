@@ -10,17 +10,22 @@ import java.net.URLEncoder
 /**
  * OttBanglaTv: only the live TV channels of OttBangla.
  *
- * Two home categories, exactly as the site groups them:
- *  - "Live Tv"  - the flat all_tv_channel list (125 channels, one page).
- *  - "Live Tv 2" - the same channels grouped by the site's own 12 categories
- *    (Sports, Hindi Channel, Kolkata, Kids, Event, Popular, Others, Music,
- *    Islamic, News, BD Channel, Movie Channel), one home row per category.
+ * Two home categories, exactly like the app's menu:
+ *  - "Live Tv"   - the site's channels grouped by its own categories
+ *    (Movie Channel, BD Channel-(বাংলা চ্যানেল), News Channel, ...). The
+ *    category list is fetched from the API on every home load, so a category
+ *    the site adds or removes shows up by itself; each row is named exactly
+ *    as the API's "title", nothing prefixed or hardcoded.
+ *  - "Live Tv 2" - the flat all_tv_channel list (every channel in one grid).
  *
  * Search searches TV channels only (search type=live), never movies or
- * series. No TMDB here: a channel entry shows the site's own poster,
- * background and label. Streams are HLS; the link carries the official
- * app's "exoplayer" User-Agent because the site's CDNs redirect every
- * other UA to Telegram.
+ * series. No TMDB here: a channel shows the site's own poster and banner.
+ *
+ * Streams are HLS. The link carries the official app's User-Agent - the app
+ * builds "Dalvik/2.1.0/<appVersion> (Linux;Android <os>) ExoPlayerLib/2.18.7"
+ * (decompiled PlayerActivity.S), and the khelalive.top CDNs redirect every
+ * other UA to Telegram. Channel fields user_agent / referer / origin /
+ * cookie from the API override the default, like ChannelData.toStreamData().
  */
 class OttBanglaTvProvider : MainAPI() {
     override var mainUrl = "https://ottbangla.top"
@@ -38,26 +43,8 @@ class OttBanglaTvProvider : MainAPI() {
         "Accept" to "application/json",
     )
 
-    /** Category names come from the API; "cat/<id>" is only a stable section key. */
-    private val categorySections = listOf(
-        "1" to "Sports",
-        "2" to "Hindi Channel",
-        "3" to "Kolkata",
-        "4" to "Kids",
-        "5" to "Event",
-        "6" to "Popular",
-        "7" to "Others",
-        "8" to "Music",
-        "9" to "Islamic",
-        "10" to "News",
-        "11" to "BD Channel",
-        "12" to "Movie Channel",
-    )
-
-    override val mainPage = mainPageOf(
-        "all" to "Live Tv",
-        *categorySections.map { (id, label) -> "cat/$id" to "Live Tv 2 · $label" }.toTypedArray(),
-    )
+    /** The official app's ExoPlayer User-Agent (versionName 2.1.0). */
+    private val appUserAgent = "Dalvik/2.1.0/2.1.0 (Linux;Android 13) ExoPlayerLib/2.18.7"
 
     // ---------------- API ----------------
 
@@ -66,6 +53,10 @@ class OttBanglaTvProvider : MainAPI() {
         if (res.code != 200) return@runCatching null
         mapper.readTree(res.text)
     }.getOrNull()
+
+    /** The site's live TV categories, live from the API on every call. */
+    private suspend fun categories(): List<JsonNode> =
+        get("all_tv_channel_by_category?limit=100")?.toList().orEmpty()
 
     // ---------------- URL helpers ----------------
 
@@ -83,23 +74,35 @@ class OttBanglaTvProvider : MainAPI() {
 
     // ---------------- Home ----------------
 
+    override val mainPage = mainPageOf(
+        "categories" to "Live Tv",
+        "all" to "Live Tv 2",
+    )
+
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        // "Live Tv": one flat list, everything the site has (the endpoint
-        // returns the same 125 channels for every page, so page 2 is the end).
+        // "Live Tv 2": every channel in one flat grid (the endpoint returns the
+        // same fixed list for every page, so only the first page has content).
         if (request.data == "all") {
             val channels = get("all_tv_channel?page=$page")?.toList().orEmpty()
             val items = channels.mapNotNull { it.toSearch() }
-            return newHomePageResponse(HomePageList(request.name, items), items.isNotEmpty() && page < 2)
+            return newHomePageResponse(HomePageList(request.name, items), false)
         }
 
-        // "Live Tv 2" rows: the site's own categories; same fixed list per
-        // category, so only the first page has content.
-        val categoryId = request.data.removePrefix("cat/")
-        val groups = get("all_tv_channel_by_category?limit=100")?.toList().orEmpty()
-        val channels = groups.firstOrNull { it["live_tv_category_id"]?.asText() == categoryId }
-            ?.get("channels")?.toList().orEmpty()
-        val items = channels.mapNotNull { it.toSearch() }
-        return newHomePageResponse(HomePageList(request.name, items), false)
+        // "Live Tv": one row per site category, named exactly as the API's
+        // "title" ("Movie Channel", "BD Channel-(বাংলা চ্যানেল)", ...). The
+        // category list is fetched from the API on every home load, so a
+        // category the site adds or removes shows up by itself; nothing is
+        // hardcoded. Fixed lists -> only the first page has content.
+        if (page > 1) return newHomePageResponse(emptyList(), false)
+        val rows = categories().mapNotNull { cat ->
+            val title = cat["title"]?.asText()?.trim()?.takeIf { it.isNotEmpty() }
+                ?: return@mapNotNull null
+            val items = cat["channels"]?.toList().orEmpty().mapNotNull { it.toSearch() }
+            HomePageList(title, items)
+        }
+        return newHomePageResponse(
+            rows.ifEmpty { listOf(HomePageList(request.name, emptyList())) }, false
+        )
     }
 
     // ---------------- Search ----------------
@@ -110,7 +113,7 @@ class OttBanglaTvProvider : MainAPI() {
         val items = data?.get("tv_channels")?.toList().orEmpty()
             .mapNotNull { it.toSearch() }
             .distinctBy { it.url }
-        return newSearchResponseList(items, items.isNotEmpty() && page < 5)
+        return newSearchResponseList(items, false)
     }
 
     /** Channel card: the API "thumbnail_url" is the square logo, "poster_url" the wide banner. */
@@ -135,8 +138,6 @@ class OttBanglaTvProvider : MainAPI() {
         val plot = data["description"]?.asText()?.takeIf { it.isNotBlank() }
         val label = data["stream_label"]?.asText()?.takeIf { it.isNotBlank() }
 
-        // The stream url is the data url; loadLinks re-reads the channel so the
-        // app can also refresh it from a recommendation card.
         return newLiveStreamLoadResponse(name, channelUrl(id), channelUrl(id)) {
             this.posterUrl = poster
             this.backgroundPosterUrl = background
@@ -157,16 +158,26 @@ class OttBanglaTvProvider : MainAPI() {
         val details = get("single_details?type=tv&id=$id") ?: return false
         var found = false
 
-        suspend fun send(url: String?, label: String, fileType: String?) {
+        // The official app's UA by default; per-channel API values override it,
+        // exactly like ChannelData.toStreamData() in the app.
+        fun headersOf(node: JsonNode): Map<String, String> {
+            val ua = node["user_agent"]?.asText()?.takeIf { it.isNotBlank() && it != "Default" }
+                ?: appUserAgent
+            val extra = buildMap {
+                node["referer"]?.asText()?.takeIf { it.isNotBlank() }?.let { put("Referer", it) }
+                node["origin"]?.asText()?.takeIf { it.isNotBlank() }?.let { put("Origin", it) }
+                node["cookie"]?.asText()?.takeIf { it.isNotBlank() }?.let { put("Cookie", it) }
+            }
+            return mapOf("User-Agent" to ua) + extra
+        }
+
+        suspend fun send(url: String?, label: String, fileType: String?, headerNode: JsonNode) {
             if (!url.isNullOrEmpty() && url.startsWith("http")) {
                 found = true
                 callback.invoke(
                     newExtractorLink(name, label.ifBlank { name }, url, linkType(url, fileType)) {
                         this.quality = Qualities.Unknown.value
-                        // The official app's ExoPlayer factory sends exactly this
-                        // User-Agent and the site's CDNs block every other UA
-                        // with a redirect to Telegram.
-                        this.headers = mapOf("User-Agent" to "exoplayer")
+                        this.headers = headersOf(headerNode)
                     }
                 )
             }
@@ -175,11 +186,11 @@ class OttBanglaTvProvider : MainAPI() {
         // The main stream, then any additional media sources of the channel
         // (their "source" is the stream type, "url" the playable link).
         send(details["stream_url"]?.asText(), details["stream_label"]?.asText() ?: name,
-            details["stream_from"]?.asText())
+            details["stream_from"]?.asText(), details)
         details["additional_media_source"]?.forEach { media ->
             val label = media["label"]?.asText()?.takeIf { it.isNotBlank() }
                 ?: details["tv_name"]?.asText() ?: name
-            send(media["url"]?.asText(), label, media["source"]?.asText())
+            send(media["url"]?.asText(), label, media["source"]?.asText(), media)
         }
         return found
     }
