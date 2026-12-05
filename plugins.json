@@ -111,14 +111,14 @@
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/OttBanglaProvider.cs3",
         "status": 1,
-        "version": 1,
+        "version": 2,
         "name": "OttBanglaProvider",
         "internalName": "OttBanglaProvider",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "OttBangla Movies and Series",
-        "fileSize": 23429,
+        "fileSize": 23603,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
         "language": "bn",
         "tvTypes": [
@@ -127,6 +127,6 @@
         ],
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/OttBanglaProvider/icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-7646baf753f2df0c1022259cb770f1ef16cf8a6751362ff5d55e6463a2f849d6"
+        "fileHash": "sha256-ff993ff28783999d6a740fb3927d0d00fc8993fb2d68a4e53673f0ee818b95dd"
     }
 ]
