@@ -45,6 +45,9 @@ class OttBanglaProvider : MainAPI() {
         "Drama" to "10",
     )
 
+    /** Genres that contain series; used as fallback when an item omits is_tvseries. */
+    private val seriesGenres = setOf("5", "6", "10")
+
     override val mainPage = mainPageOf(
         "movies" to "Movies",
         "tvseries" to "Series",
@@ -98,7 +101,12 @@ class OttBanglaProvider : MainAPI() {
     // ---------------- Home ----------------
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val items = catalog(request.data, page).mapNotNull { it.toSearch() }
+        // The tvseries listing does not include is_tvseries on its items, and a
+        // genre section mixes both kinds, so: the section decides the default,
+        // and the item field wins only when it is actually present.
+        val sectionIsSeries = request.data == "tvseries" ||
+            (request.data.startsWith("genre/") && request.data.removePrefix("genre/") in seriesGenres)
+        val items = catalog(request.data, page).mapNotNull { it.toSearch(defaultSeries = sectionIsSeries) }
         return newHomePageResponse(HomePageList(request.name, items), items.isNotEmpty())
     }
 
@@ -114,10 +122,16 @@ class OttBanglaProvider : MainAPI() {
     }
 
     /** Catalog card: the API "thumbnail_url" is the portrait poster, "poster_url" the wide backdrop. */
-    private fun JsonNode.toSearch(): SearchResponse? {
+    private fun JsonNode.toSearch(defaultSeries: Boolean = false): SearchResponse? {
         val id = this["videos_id"]?.asText() ?: return null
         val title = this["title"]?.asText()?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        val isSeries = this["is_tvseries"]?.asText() == "1"
+        // Listings other than movies/genre/search (tvseries, related_*) omit
+        // is_tvseries, so fall back to the caller's section type.
+        val isSeries = when (this["is_tvseries"]?.asText()) {
+            "1" -> true
+            "0" -> false
+            else -> defaultSeries
+        }
         val poster = this["thumbnail_url"]?.asText()?.takeIf { it.isNotBlank() }
         val year = this["release"]?.asText()?.take(4)?.toIntOrNull()
         val quality = getQualityFromString(this["video_quality"]?.asText())
@@ -154,8 +168,9 @@ class OttBanglaProvider : MainAPI() {
         val isSeries = type == "tvseries" || data["is_tvseries"]?.asText() == "1"
 
         // "You may also like": the related titles of the same kind, like the app shows.
+        // related_* items omit is_tvseries, so pass the page's own kind as default.
         val related = if (isSeries) data["related_tvseries"] else data["related_movie"]
-        val recommendations = related?.mapNotNull { it.toSearch() } ?: emptyList()
+        val recommendations = related?.mapNotNull { it.toSearch(defaultSeries = isSeries) } ?: emptyList()
 
         if (isSeries) {
             val episodes = mutableListOf<Episode>()
@@ -228,6 +243,11 @@ class OttBanglaProvider : MainAPI() {
                 callback.invoke(
                     newExtractorLink(name, label.ifBlank { name }, url, linkType(url, fileType)) {
                         this.quality = qualityIn(url)
+                        // The official app's ExoPlayer factory sends exactly this
+                        // User-Agent (DefaultHttpDataSourceFactory("exoplayer") in
+                        // the OXOO player) and the uploadbari/ejuda CDNs block
+                        // every other UA with a redirect to Telegram.
+                        this.headers = mapOf("User-Agent" to "exoplayer")
                     }
                 )
             }
