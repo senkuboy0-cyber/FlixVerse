@@ -107,5 +107,26 @@
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/NetMirrorProvider/icon.png",
         "apiVersion": 1,
         "fileHash": "sha256-5514378fda8048df9506b28e07980c2fc518b607b222b4700f9ff9130f4b136d"
+    },
+    {
+        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/ScreenixProvider.cs3",
+        "status": 1,
+        "version": 1,
+        "name": "ScreenixProvider",
+        "internalName": "ScreenixProvider",
+        "authors": [
+            "senkuboy0-cyber"
+        ],
+        "description": "Screenix Movies and Series",
+        "fileSize": 23148,
+        "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
+        "language": "bn",
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/ScreenixProvider/icon.png",
+        "apiVersion": 1,
+        "fileHash": "sha256-8de05005a9a347d9bb8ec4831ce6bddad183f15398bcf2829886cf6d7e7d22bf"
     }
 ]
