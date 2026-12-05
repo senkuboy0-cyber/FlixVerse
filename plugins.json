@@ -111,14 +111,14 @@
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/OttBanglaProvider.cs3",
         "status": 1,
-        "version": 3,
+        "version": 4,
         "name": "OttBanglaProvider",
         "internalName": "OttBanglaProvider",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "OttBangla Movies and Series",
-        "fileSize": 24059,
+        "fileSize": 32446,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
         "language": "bn",
         "tvTypes": [
@@ -127,6 +127,26 @@
         ],
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/OttBanglaProvider/icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-aee5e8f5bdd875c9be32f7d29117a9324bbadbd36557b4f3fd177b0b174de60b"
+        "fileHash": "sha256-8d140562ee901565a1b9ccfa13e6521cecd700d52654bb400589f49d6055a3ce"
+    },
+    {
+        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/OttBanglaTv.cs3",
+        "status": 1,
+        "version": 1,
+        "name": "OttBanglaTv",
+        "internalName": "OttBanglaTv",
+        "authors": [
+            "senkuboy0-cyber"
+        ],
+        "description": "OttBangla Live TV Channels",
+        "fileSize": 16676,
+        "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
+        "language": "bn",
+        "tvTypes": [
+            "Live"
+        ],
+        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/OttBanglaTv/icon.png",
+        "apiVersion": 1,
+        "fileHash": "sha256-2c0b5dd97621268193b4dccc569e650aa31444cd24d95d6d79aa04cb3fc03e66"
     }
 ]
