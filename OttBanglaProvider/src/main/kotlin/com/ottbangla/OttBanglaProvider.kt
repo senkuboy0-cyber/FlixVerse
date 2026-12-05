@@ -211,7 +211,7 @@ class OttBanglaProvider : MainAPI() {
     ): Boolean {
         var found = false
 
-        fun sendSubtitles(list: JsonNode?) {
+        suspend fun sendSubtitles(list: JsonNode?) {
             list?.forEach { sub ->
                 val url = sub["url"]?.asText()?.takeIf { it.startsWith("http") } ?: return@forEach
                 val language = sub["language"]?.asText()
@@ -222,7 +222,7 @@ class OttBanglaProvider : MainAPI() {
             }
         }
 
-        fun send(url: String?, label: String, fileType: String?) {
+        suspend fun send(url: String?, label: String, fileType: String?) {
             if (!url.isNullOrEmpty() && url.startsWith("http")) {
                 found = true
                 callback.invoke(
