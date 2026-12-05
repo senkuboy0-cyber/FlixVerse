@@ -2,13 +2,13 @@
 version = 1
 
 android {
-    // Root build sets namespace "com.anime"; override so resources are looked up under com.screenix
-    namespace = "com.screenix"
+    // Root build sets namespace "com.anime"; override so resources are looked up under com.ottbangla
+    namespace = "com.ottbangla"
 }
 
 cloudstream {
     language = "bn"
-    description = "Screenix Movies and Series"
+    description = "OttBangla Movies and Series"
     authors = listOf("senkuboy0-cyber")
 
     /**
@@ -24,5 +24,5 @@ cloudstream {
         "TvSeries"
     )
 
-    iconUrl = "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/ScreenixProvider/icon.png"
+    iconUrl = "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/OttBanglaProvider/icon.png"
 }
