@@ -74,7 +74,7 @@ class ScreenixProvider : MainAPI() {
         val poster = this["poster_url"]?.asText()?.takeIf { it.isNotBlank() }
             ?: this["thumbnail_url"]?.asText()?.takeIf { it.isNotBlank() }
         val year = this["release"]?.asText()?.take(4)?.toIntOrNull()
-        val quality = this["video_quality"]?.asText()?.takeIf { it.isNotBlank() }
+        val quality = getQualityFromString(this["video_quality"]?.asText())
         return if (isSeries) {
             newTvSeriesSearchResponse(title, url, type) {
                 this.posterUrl = poster
@@ -167,7 +167,7 @@ class ScreenixProvider : MainAPI() {
         val parts = data.split("/")
         var found = false
 
-        fun sendSubtitles(list: JsonNode?) {
+        suspend fun sendSubtitles(list: JsonNode?) {
             list?.forEach { sub ->
                 val url = sub["url"]?.asText()?.takeIf { it.startsWith("http") } ?: return@forEach
                 val language = sub["language"]?.asText()
@@ -178,7 +178,7 @@ class ScreenixProvider : MainAPI() {
             }
         }
 
-        fun send(url: String?, label: String, fileType: String?) {
+        suspend fun send(url: String?, label: String, fileType: String?) {
             if (!url.isNullOrEmpty() && url.startsWith("http")) {
                 found = true
                 callback.invoke(
