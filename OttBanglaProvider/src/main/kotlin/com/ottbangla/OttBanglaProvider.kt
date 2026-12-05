@@ -15,8 +15,10 @@ import java.net.URLEncoder
  * scroll keeps loading while scrolling.
  *
  * Details pages show title, poster, background, description, year, duration
- * and the "You may also like" recommendations. Trailer, cast, writer and
- * director are not included.
+ * and the "You may also like" recommendations. Backdrop, title logo and
+ * description come from TMDB (searched by cleaned name + year) because the
+ * site has none; the site's own poster stays as the fallback background.
+ * Trailer, cast, writer and director are not included.
  */
 class OttBanglaProvider : MainAPI() {
     override var mainUrl = "https://ottbangla.top"
@@ -162,10 +164,18 @@ class OttBanglaProvider : MainAPI() {
         val poster = data["thumbnail_url"]?.asText()?.takeIf { it.isNotBlank() }
             ?: data["poster_url"]?.asText()?.takeIf { it.isNotBlank() }
         val background = data["poster_url"]?.asText()?.takeIf { it.isNotBlank() } ?: poster
+        // Every OttBangla description is empty ("No Plot Found" in the app), so
+        // the plot comes from TMDB; the API text would win if one ever appears.
         val plot = data["description"]?.asText()?.takeIf { it.isNotBlank() }
-        val year = data["release"]?.asText()?.take(4)?.toIntOrNull()
+        val year = data["release"]?.asText()?.take(4)?.toIntOrNull()?.takeIf { it > 1900 }
         val duration = data["runtime"]?.asText()?.filter { it.isDigit() }?.takeIf { it.isNotEmpty() }?.toIntOrNull()
         val isSeries = type == "tvseries" || data["is_tvseries"]?.asText() == "1"
+
+        // Backdrop, title logo and description from TMDB (nothing else); the
+        // site's own wide poster stays as the fallback background.
+        val tmdb = TmdbHelper.artwork(title, year, !isSeries)
+        val finalPlot = plot ?: tmdb.description
+        val finalBackground = tmdb.backdrop ?: background
 
         // "You may also like": the related titles of the same kind, like the app shows.
         // related_* items omit is_tvseries, so pass the page's own kind as default.
@@ -198,20 +208,22 @@ class OttBanglaProvider : MainAPI() {
             }
             return newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
                 this.posterUrl = poster
-                this.backgroundPosterUrl = background
-                this.plot = plot
+                this.backgroundPosterUrl = finalBackground
+                this.plot = finalPlot
                 this.year = year
                 this.duration = duration
+                this.logoUrl = tmdb.logo
                 this.recommendations = recommendations
             }
         }
 
         return newMovieLoadResponse(title, url, TvType.Movie, itemUrl(false, id)) {
             this.posterUrl = poster
-            this.backgroundPosterUrl = background
-            this.plot = plot
+            this.backgroundPosterUrl = finalBackground
+            this.plot = finalPlot
             this.year = year
             this.duration = duration
+            this.logoUrl = tmdb.logo
             this.recommendations = recommendations
         }
     }
