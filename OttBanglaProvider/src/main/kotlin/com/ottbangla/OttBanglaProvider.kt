@@ -86,10 +86,10 @@ class OttBanglaProvider : MainAPI() {
 
     /** "https://site/movie/123" -> ("movie", "123"); also tolerates bare "movie/123". */
     private fun parseItemUrl(url: String): Pair<String, String> {
-        val clean = url.removePrefix("$mainUrl/").substringAfter("://", url.substringAfter("://"))
-        val kind = clean.substringBefore('/')
-        val id = clean.substringAfter('/').substringBefore('/')
-        return kind to id
+        val parts = url.substringAfter("://", url).split("/")
+        val index = parts.indexOfFirst { it == "movie" || it == "tvseries" }
+        if (index == -1) return "" to ""
+        return parts[index] to parts.getOrNull(index + 1).orEmpty()
     }
 
     private fun numberIn(label: String): Int? =
@@ -234,14 +234,14 @@ class OttBanglaProvider : MainAPI() {
         }
 
         when {
-            data.startsWith("$mainUrl/episode/") -> {
-                // episode/<seriesId>/<seasonId>/<episodeId>
-                val parts = data.removePrefix("$mainUrl/").split("/")
-                val details = singleDetails("tvseries", parts.getOrNull(1) ?: return false) ?: return false
+            data.contains("/episode/") -> {
+                // after "episode/": <seriesId>/<seasonId>/<episodeId>
+                val parts = data.substringAfter("episode/").split("/")
+                val details = singleDetails("tvseries", parts.getOrNull(0) ?: return false) ?: return false
                 val season = details["season"]?.toList()
-                    ?.firstOrNull { it["seasons_id"]?.asText() == parts.getOrNull(2) }
+                    ?.firstOrNull { it["seasons_id"]?.asText() == parts.getOrNull(1) }
                 val episode = season?.get("episodes")?.toList()
-                    ?.firstOrNull { it["episodes_id"]?.asText() == parts.getOrNull(3) }
+                    ?.firstOrNull { it["episodes_id"]?.asText() == parts.getOrNull(2) }
                 if (episode != null) {
                     val label = episode["episodes_name"]?.asText()?.takeIf { it.isNotBlank() } ?: name
                     send(episode["file_url"]?.asText(), label, episode["file_type"]?.asText())
