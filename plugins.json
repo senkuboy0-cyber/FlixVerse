@@ -132,14 +132,14 @@
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/OttBanglaTv.cs3",
         "status": 1,
-        "version": 1,
+        "version": 2,
         "name": "OttBanglaTv",
         "internalName": "OttBanglaTv",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "OttBangla Live TV Channels",
-        "fileSize": 16676,
+        "fileSize": 17093,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
         "language": "bn",
         "tvTypes": [
@@ -147,6 +147,6 @@
         ],
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/OttBanglaTv/icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-2c0b5dd97621268193b4dccc569e650aa31444cd24d95d6d79aa04cb3fc03e66"
+        "fileHash": "sha256-f64bb16fa236935f8712a675995784adfcb783998a547b85fc2bd397165165fc"
     }
 ]
