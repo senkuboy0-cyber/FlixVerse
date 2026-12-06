@@ -118,7 +118,7 @@
             "senkuboy0-cyber"
         ],
         "description": "OttBangla Movies and Series",
-        "fileSize": 32446,
+        "fileSize": 32796,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
         "language": "bn",
         "tvTypes": [
@@ -127,6 +127,6 @@
         ],
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/OttBanglaProvider/icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-8d140562ee901565a1b9ccfa13e6521cecd700d52654bb400589f49d6055a3ce"
+        "fileHash": "sha256-fa4d2881f772e55816f3585b41fcc3f74412a448ba39214e7935c29915b50471"
     }
 ]
