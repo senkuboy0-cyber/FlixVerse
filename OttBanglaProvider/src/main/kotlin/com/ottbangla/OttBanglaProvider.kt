@@ -258,17 +258,8 @@ class OttBanglaProvider : MainAPI() {
                         // The official app's ExoPlayer factory sends exactly this
                         // User-Agent (DefaultHttpDataSourceFactory("exoplayer") in
                         // the OXOO player) and the uploadbari/ejuda CDNs block
-                        // every other UA with a redirect to Telegram, so it stays
-                        // the default for every video link.
-                        //
-                        // Exception: moviekhor's multidownload gateway accepts any
-                        // UA, but its file host (*.multidownload.cyou) rejects
-                        // player UAs such as "exoplayer" with 404 ("File not found"
-                        // / "File not optimized yet"), which the app shows as
-                        // "Remote error". A plain browser UA is what the site's own
-                        // web player sends and it plays fine, so those hosts get
-                        // the browser UA instead.
-                        this.headers = mapOf("User-Agent" to playbackUserAgent(url))
+                        // every other UA with a redirect to Telegram.
+                        this.headers = mapOf("User-Agent" to "exoplayer")
                     }
                 )
             }
@@ -330,31 +321,5 @@ class OttBanglaProvider : MainAPI() {
 
     companion object {
         private val mapper by lazy { com.fasterxml.jackson.module.kotlin.jacksonObjectMapper() }
-
-        /**
-         * UA the uploadbari/ejuda CDNs require. Do not remove: these CDNs
-         * redirect every other User-Agent to Telegram, which kills playback
-         * for most direct video links of this provider.
-         */
-        private const val EXOPLAYER_USER_AGENT = "exoplayer"
-
-        /**
-         * Plain browser UA for hosts that filter player UAs. moviekhor.top
-         * links are served through a multidownload gateway whose file host
-         * (*.multidownload.cyou) answers "exoplayer" with 404, which the
-         * player surfaces as "Remote error"; a browser UA plays the same
-         * file. Same UA string as HubResolver uses for its hosts.
-         */
-        private const val BROWSER_USER_AGENT =
-            "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
-
-        /** moviekhor's multidownload chain needs the browser UA. */
-        private fun needsBrowserUa(url: String): Boolean =
-            url.contains("moviekhor", ignoreCase = true) ||
-                url.contains("multidownload", ignoreCase = true)
-
-        /** Per-link playback User-Agent: browser UA for multidownload hosts, ExoPlayer UA otherwise. */
-        fun playbackUserAgent(url: String): String =
-            if (needsBrowserUa(url)) BROWSER_USER_AGENT else EXOPLAYER_USER_AGENT
     }
 }
