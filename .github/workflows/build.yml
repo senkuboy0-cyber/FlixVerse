@@ -37,7 +37,6 @@ jobs:
           ./gradlew FourKHDHubProvider:make
           ./gradlew NetMirrorProvider:make
           ./gradlew OttBanglaProvider:make
-          ./gradlew OttBanglaTv:make
           ./gradlew makePluginsJson
           mkdir -p build
           cp MlsbdProvider/build/MlsbdProvider.cs3 build/
@@ -46,7 +45,6 @@ jobs:
           cp FourKHDHubProvider/build/FourKHDHubProvider.cs3 build/
           cp NetMirrorProvider/build/NetMirrorProvider.cs3 build/
           cp OttBanglaProvider/build/OttBanglaProvider.cs3 build/
-          cp OttBanglaTv/build/OttBanglaTv.cs3 build/
           echo '{
             "name": "FlixVerse",
             "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/assets/icons/transparency.png",
