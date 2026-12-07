@@ -128,5 +128,25 @@
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/OttBanglaProvider/icon.png",
         "apiVersion": 1,
         "fileHash": "sha256-8d140562ee901565a1b9ccfa13e6521cecd700d52654bb400589f49d6055a3ce"
+    },
+    {
+        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/StoryTvProvider.cs3",
+        "status": 1,
+        "version": 1,
+        "name": "StoryTvProvider",
+        "internalName": "StoryTvProvider",
+        "authors": [
+            "senkuboy0-cyber"
+        ],
+        "description": "Story TV short dramas and vertical series provider",
+        "fileSize": 38988,
+        "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
+        "language": "hi",
+        "tvTypes": [
+            "TvSeries"
+        ],
+        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/StoryTvProvider/icon.png",
+        "apiVersion": 1,
+        "fileHash": "sha256-0a1c9e998ea13be1fbf234e92793cd5537c26ff389f0d33797d8e8590dbb1480"
     }
 ]
