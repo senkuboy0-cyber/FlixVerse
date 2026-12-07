@@ -35,7 +35,6 @@ jobs:
           ./gradlew CastleTvProvider:make
           ./gradlew MovieBoxProvider:make
           ./gradlew FourKHDHubProvider:make
-          ./gradlew NetMirrorProvider:make
           ./gradlew OttBanglaProvider:make
           ./gradlew StoryTvProvider:make
           ./gradlew makePluginsJson
@@ -44,7 +43,6 @@ jobs:
           cp CastleTvProvider/build/CastleTvProvider.cs3 build/
           cp MovieBoxProvider/build/MovieBoxProvider.cs3 build/
           cp FourKHDHubProvider/build/FourKHDHubProvider.cs3 build/
-          cp NetMirrorProvider/build/NetMirrorProvider.cs3 build/
           cp OttBanglaProvider/build/OttBanglaProvider.cs3 build/
           cp StoryTvProvider/build/StoryTvProvider.cs3 build/
           echo '{
