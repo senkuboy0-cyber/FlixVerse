@@ -131,24 +131,17 @@
     },
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/RocketReelsProvider.cs3",
-        "status": 1,
-        "version": 1,
+        "status": 3,
+        "version": -1,
         "name": "RocketReelsProvider",
         "internalName": "RocketReelsProvider",
         "authors": [
             "senkuboy0-cyber"
         ],
-        "description": "Rocket Reels vertical dramas and short movies provider",
         "fileSize": 41657,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
-        "language": "hi",
-        "tvTypes": [
-            "Movie",
-            "TvSeries"
-        ],
-        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/RocketReelsProvider/icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-0d2b2256991ab94bbdfb2bc6ffc2118c0c4d3ca7fdfd824f62558f1e8ceef8d9"
+        "fileHash": "sha256-a68183424d6f701ec4c812ad9ed70908b31831de9df0d60e3227f94e80341e05"
     },
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/StoryTvProvider.cs3",
