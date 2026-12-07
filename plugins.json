@@ -130,20 +130,6 @@
         "fileHash": "sha256-8d140562ee901565a1b9ccfa13e6521cecd700d52654bb400589f49d6055a3ce"
     },
     {
-        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/RocketReelsProvider.cs3",
-        "status": 3,
-        "version": -1,
-        "name": "RocketReelsProvider",
-        "internalName": "RocketReelsProvider",
-        "authors": [
-            "senkuboy0-cyber"
-        ],
-        "fileSize": 41657,
-        "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
-        "apiVersion": 1,
-        "fileHash": "sha256-a68183424d6f701ec4c812ad9ed70908b31831de9df0d60e3227f94e80341e05"
-    },
-    {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/StoryTvProvider.cs3",
         "status": 1,
         "version": 2,
