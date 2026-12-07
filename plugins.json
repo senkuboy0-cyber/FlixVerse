@@ -139,7 +139,7 @@
             "senkuboy0-cyber"
         ],
         "description": "Story TV short dramas and vertical series provider",
-        "fileSize": 70248,
+        "fileSize": 70216,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
         "language": "hi",
         "tvTypes": [
@@ -147,6 +147,6 @@
         ],
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/StoryTvProvider/icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-75bb5022f451df129d8a7ff75223451ee33b7ba315cb0f49e8ff704d278aef20"
+        "fileHash": "sha256-b0d44f9d34757fa579d2cca14c294f1d301f1851dcade0cef94bd43d363de0ad"
     }
 ]
