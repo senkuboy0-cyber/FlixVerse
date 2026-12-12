@@ -127,26 +127,5 @@
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/StoryTvProvider/icon.png",
         "apiVersion": 1,
         "fileHash": "sha256-b0d44f9d34757fa579d2cca14c294f1d301f1851dcade0cef94bd43d363de0ad"
-    },
-    {
-        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/VzyProvider.cs3",
-        "status": 1,
-        "version": 1,
-        "name": "VzyProvider",
-        "internalName": "VzyProvider",
-        "authors": [
-            "senkuboy0-cyber"
-        ],
-        "description": "Vzy Movies and Series",
-        "fileSize": 25892,
-        "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
-        "language": "hi",
-        "tvTypes": [
-            "TvSeries",
-            "Movie"
-        ],
-        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/VzyProvider/icon.png",
-        "apiVersion": 1,
-        "fileHash": "sha256-56cbc27ebe154bac8cb0fa35093de8ee44d996906b6bfac3ca5769742cf26a8f"
     }
 ]
