@@ -5,9 +5,9 @@ plugins {
 }
 
 rootProject.name = "FlixVerse"
-include("MlsbdProvider")
-include("CastleTvProvider")
-include("MovieBoxProvider")
-include("FourKHDHubProvider")
-include("OttBanglaProvider")
-include("StoryTvProvider")
+include("Mlsbd")
+include("CastleTv")
+include("MovieBox")
+include("FourKHDHub")
+include("OttBangla")
+include("StoryTv")
