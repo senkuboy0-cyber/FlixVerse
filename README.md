@@ -4,12 +4,11 @@
 
 # ⭐ FlixVerse
 
-**A modular CloudStream extension repository for Movies, TV Series & Anime — Hindi and Bangla, with multi-audio dubbing and subtitle support.**
+**A modular CloudStream extension repository for Movies, TV Series & Anime — with multi-language audio, dubbing and subtitle support.**
 
 ![Platform](https://img.shields.io/badge/Platform-Android_5.0%2B-3DDC84?style=for-the-badge&logo=android&logoColor=white)
 ![Built with](https://img.shields.io/badge/Built_with-Cloudstream3-6A0DAD?style=for-the-badge&logo=android&logoColor=white)
 ![Language](https://img.shields.io/badge/Code-Kotlin-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white)
-![Languages](https://img.shields.io/badge/Audio-Hindi_•_Bangla-FF6D00?style=for-the-badge)
 ![Build](https://img.shields.io/badge/Build-GitHub_Actions-2088FF?style=for-the-badge&logo=githubactions&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-101010?style=for-the-badge&logo=law&logoColor=white)
 
@@ -24,7 +23,6 @@
 ## 📑 Table of Contents
 
 - [Introduction](#-introduction)
-- [Features](#-features)
 - [Tech Stack](#-tech-stack)
 - [Installation](#-installation)
 - [Build From Source](#-build-from-source)
@@ -41,29 +39,13 @@
 
 **FlixVerse** is a self-contained extension repository for the [Cloudstream](https://github.com/recloudstream/cloudstream) Android application. Rather than shipping one monolithic plugin, it is organised as a **collection of independent provider modules** — every top-level folder compiles into its own `.cs3` plugin with its own version number, icon, and metadata. This modular design means a single provider can be updated, fixed, or rolled back without touching any of the others.
 
-The repository covers **Movies, TV Series, Anime, Anime Movies and Cartoons**, with content in **Hindi and Bangla** alongside multi-audio tracks and subtitles. Providers are free to implement whichever sources they specialise in — from mainstream cinema and long-running series to short-form vertical dramas — and the repository manifest (`repo.json`) ties everything together so the CloudStream app can discover and install every plugin from a single URL.
+The repository covers **Movies, TV Series, Anime and Cartoons** with multi-language audio tracks and subtitle support. Providers are free to implement whichever sources they specialise in, and the repository manifest (`repo.json`) ties everything together so the CloudStream app can discover and install every plugin from a single URL.
 
 Behind the scenes, FlixVerse relies fully on **GitHub Actions for continuous delivery**. Every push to the `main` branch automatically compiles all provider modules, generates the `plugins.json` manifest, and publishes the artifacts to the `builds` branch. Users therefore always install the latest, automatically-built version of every plugin — no manual packaging steps are ever required from a maintainer.
 
 Whether you are a CloudStream user who just wants to add the repository, or a developer who wants to study how a multi-module CloudStream extension repo is wired together (Gradle configuration, plugin manifests, CI deployment), this README covers everything you need.
 
 Every top-level provider folder ships its own `build.gradle.kts` with the plugin metadata (description, language, `tvTypes`, icon URL, status, version) and keeps its Kotlin sources under `src/main/kotlin/`, while the root `build.gradle.kts` applies the Android library + CloudStream Gradle plugins and the shared dependency list to every subproject — so individual modules stay small and consistent.
-
----
-
-## ✨ Features
-
-- 🧩 **Modular architecture** — every provider lives in its own Gradle module and builds into a separate `.cs3` plugin.
-- 🔢 **Independent versioning** — each module carries its own `version` counter, so plugins update individually.
-- 🌍 **Hindi & Bangla content** — extensions target both `hi` and `bn` metadata languages.
-- 🎬 **Movies & TV Series** — plus `Anime`, `AnimeMovie` and `Cartoon` coverage across the catalogue.
-- 🔊 **Multi-audio support** — providers expose multiple audio tracks and dubs where the source offers them.
-- 🖼️ **TMDB-backed artwork** — backdrop, logo and episode metadata integration for a polished browsing experience.
-- 📚 **Subtitle support** — where the underlying source provides subtitle tracks.
-- ♾️ **Short-form dramas** — vertical/short drama series have a home alongside traditional titles.
-- 🤖 **Fully automated CI/CD** — GitHub Actions builds, manifests and deploys on every push; nothing is released by hand.
-- 🔗 **One-URL installation** — the entire catalogue is installable inside CloudStream from a single repository URL.
-- 📜 **Open source (MIT)** — free to study, modify and redistribute under the terms of the MIT license.
 
 ---
 
