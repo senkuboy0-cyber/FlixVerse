@@ -140,7 +140,7 @@ cd FlixVerse
 The Gradle wrapper JAR is downloaded on demand (see the CI workflow) — Gradle resolves it automatically the first time you invoke `./gradlew`:
 
 ```bash
-./gradlew <module-name>:make      # example: ./gradlew CastleTv:make
+./gradlew <module-name>:make      # builds only that module
 ```
 
 The compiled plugin is written to that module's `build/` directory as a `.cs3` file.
