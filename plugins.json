@@ -1,36 +1,36 @@
 [
     {
-        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/CastleTvProvider.cs3",
+        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/CastleTv.cs3",
         "status": 1,
         "version": 52,
-        "name": "CastleTvProvider",
-        "internalName": "CastleTvProvider",
+        "name": "CastleTv",
+        "internalName": "CastleTv",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "Castle TV Movies and Series Provider",
-        "fileSize": 210822,
+        "fileSize": 210762,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
         "language": "hi",
         "tvTypes": [
             "Movie",
             "TvSeries"
         ],
-        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/CastleTvProvider/icon.png",
+        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/CastleTv/icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-59625f29af29e4af4351947bc501b98da054aab400635ce26a306bbb122d0444"
+        "fileHash": "sha256-a2036e759939e423d10d0719fb0fce47d99cff10c56a93902b512a1ef5366123"
     },
     {
-        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/FourKHDHubProvider.cs3",
+        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/FourKHDHub.cs3",
         "status": 1,
         "version": 6,
-        "name": "FourKHDHubProvider",
-        "internalName": "FourKHDHubProvider",
+        "name": "FourKHDHub",
+        "internalName": "FourKHDHub",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "4K-HDHub Movies and Series (all qualities, TMDB artwork + episode info)",
-        "fileSize": 56453,
+        "fileSize": 56449,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
         "language": "hi",
         "tvTypes": [
@@ -38,21 +38,21 @@
             "TvSeries",
             "Anime"
         ],
-        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/FourKHDHubProvider/icon.png",
+        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/FourKHDHub/icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-4221c2a8b8a5d4cdbb8323fe244c965271a089c51172818862d3013a6dd5b1ad"
+        "fileHash": "sha256-801c25f51b4f3d9736e61cd5b26672bc81343d983b81b1c7ec3fffe448f9a178"
     },
     {
-        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/MlsbdProvider.cs3",
+        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/Mlsbd.cs3",
         "status": 1,
         "version": 6,
-        "name": "MlsbdProvider",
-        "internalName": "MlsbdProvider",
+        "name": "Mlsbd",
+        "internalName": "Mlsbd",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "MLSBD Provider for Movies and TV Series",
-        "fileSize": 112371,
+        "fileSize": 112362,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
         "language": "hi",
         "tvTypes": [
@@ -64,14 +64,14 @@
         ],
         "iconUrl": "https://mlsbd.co/wp-content/uploads/2020/09/mlsbd-icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-6cd09cbbd7ec0b866feb9916bc57f2b7953e8c4f2d61d7d302f3f267bde1206b"
+        "fileHash": "sha256-cfa8e62ac5db46363d627464559ed8bed2f6f075661225efe0891bc68fcd1159"
     },
     {
-        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/MovieBoxProvider.cs3",
+        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/MovieBox.cs3",
         "status": 1,
         "version": 24,
-        "name": "MovieBoxProvider",
-        "internalName": "MovieBoxProvider",
+        "name": "MovieBox",
+        "internalName": "MovieBox",
         "authors": [
             "senkuboy0-cyber"
         ],
@@ -83,49 +83,49 @@
             "Movie",
             "TvSeries"
         ],
-        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/MovieBoxProvider/icon.png",
+        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/MovieBox/icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-e6bc424d7c76ba8e98ce3d975d1a1393b57ac778a2bb83d5c5f981e2d6e88965"
+        "fileHash": "sha256-66c0be0265e2101c46cd10194bef4bf11356196fd99caedc944868ee4e3cc577"
     },
     {
-        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/OttBanglaProvider.cs3",
+        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/OttBangla.cs3",
         "status": 1,
         "version": 4,
-        "name": "OttBanglaProvider",
-        "internalName": "OttBanglaProvider",
+        "name": "OttBangla",
+        "internalName": "OttBangla",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "OttBangla Movies and Series",
-        "fileSize": 32446,
+        "fileSize": 32426,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
         "language": "bn",
         "tvTypes": [
             "Movie",
             "TvSeries"
         ],
-        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/OttBanglaProvider/icon.png",
+        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/OttBangla/icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-8d140562ee901565a1b9ccfa13e6521cecd700d52654bb400589f49d6055a3ce"
+        "fileHash": "sha256-f5a45a9f1bc8a67d7220245069f1cebe1c2022153e12fd20ef8666757bf7e890"
     },
     {
-        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/StoryTvProvider.cs3",
+        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/StoryTv.cs3",
         "status": 1,
         "version": 2,
-        "name": "StoryTvProvider",
-        "internalName": "StoryTvProvider",
+        "name": "StoryTv",
+        "internalName": "StoryTv",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "Story TV short dramas and vertical series provider",
-        "fileSize": 70216,
+        "fileSize": 70188,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
         "language": "hi",
         "tvTypes": [
             "TvSeries"
         ],
-        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/StoryTvProvider/icon.png",
+        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/StoryTv/icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-b0d44f9d34757fa579d2cca14c294f1d301f1851dcade0cef94bd43d363de0ad"
+        "fileHash": "sha256-8eec9e3988069634f7f5413f02a9496dc0edadece347bf7d5c004d662acbf048"
     }
 ]
