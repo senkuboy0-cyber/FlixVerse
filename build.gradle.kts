@@ -51,7 +51,7 @@ subprojects {
     apply(plugin = "com.lagradost.cloudstream3.gradle")
 
     cloudstream {
-        setRepo(System.getenv("GITHUB_REPOSITORY") ?: "https://github.com/senkuboy0-cyber/Anime-Dekho")
+        setRepo(System.getenv("GITHUB_REPOSITORY") ?: "https://github.com/senkuboy0-cyber/FlixVerse")
         authors = listOf("senkuboy0-cyber")
     }
 
@@ -107,7 +107,7 @@ subprojects {
         implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.11.0")
         implementation("org.bouncycastle:bcpkix-jdk18on:1.84")
         // Required: jsoup 1.22+ references org.jspecify.annotations in its API,
-        // Kotlin type inference needs it on the classpath (TooniboyProvider)
+        // Kotlin type inference needs it on the classpath
         implementation("org.jspecify:jspecify:1.0.0")
     }
 }

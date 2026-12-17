@@ -1,4 +1,10 @@
-version = 2
+// use an integer for version numbers
+version = 24
+
+android {
+    // Root build sets namespace "com.anime"; resources are looked up under com.moviebox
+    namespace = "com.moviebox"
+}
 
 dependencies {
     val implementation by configurations
@@ -8,8 +14,9 @@ dependencies {
 
 cloudstream {
     language = "hi"
+    description = "MovieBox Movies and Series (multi-audio)"
     authors = listOf("senkuboy0-cyber")
-    description = "Story TV short dramas and vertical series provider"
+
     /**
      * Status int as the following:
      * 0: Down
@@ -17,10 +24,12 @@ cloudstream {
      * 2: Slow
      * 3: Beta only
      * */
-    status = 1 // will be 3 if unspecified
+    status = 1
     tvTypes = listOf(
+        "Movie",
         "TvSeries"
     )
+    requiresResources = true
 
-    iconUrl = "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/StoryTvProvider/icon.png"
+    iconUrl = "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/MovieBox/icon.png"
 }
