@@ -202,7 +202,21 @@ suspend fun emitLink(
 /** GET a dldokan section page; .com 301s onto .biz, Cloudflare may challenge */
 private suspend fun fetchSectionPage(url: String, referer: String): String? {
     return runCatching {
-        app.get(url, headers = mapOf("User-Agent" to DLDOKAN_UA), referer = referer, timeout = 60).text
+        val res = app.get(url, headers = mapOf("User-Agent" to DLDOKAN_UA), referer = referer, timeout = 60)
+        val text = res.text
+        // cloudflare interstitials answer 403 without throwing, so a plain
+        // "success" is not enough - the section pages never contain these
+        // markers when they serve real content (verified against live pages)
+        if (res.code in 200..299 &&
+            !text.contains("Just a moment") &&
+            !text.contains("Attention Required")
+        ) text else app.get(
+            url,
+            headers = mapOf("User-Agent" to DLDOKAN_UA),
+            referer = referer,
+            timeout = 60,
+            interceptor = CloudflareKiller()
+        ).text
     }.getOrElse {
         runCatching {
             app.get(url, headers = mapOf("User-Agent" to DLDOKAN_UA), referer = referer, timeout = 60, interceptor = CloudflareKiller()).text
