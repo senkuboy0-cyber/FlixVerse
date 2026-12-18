@@ -88,6 +88,27 @@
         "fileHash": "sha256-66c0be0265e2101c46cd10194bef4bf11356196fd99caedc944868ee4e3cc577"
     },
     {
+        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/MovieDokan.cs3",
+        "status": 1,
+        "version": 1,
+        "name": "MovieDokan",
+        "internalName": "MovieDokan",
+        "authors": [
+            "senkuboy0-cyber"
+        ],
+        "description": "MovieDokan Provider for Movies and TV Series (DL Dokan multi-server streams and downloads)",
+        "fileSize": 79599,
+        "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
+        "language": "bn",
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "iconUrl": "https://moviedokan.vip/wp-content/uploads/2025/12/MovieDokan-Logo.png",
+        "apiVersion": 1,
+        "fileHash": "sha256-370d944b432470a86fddcd668f1c617b5ad9960927ee6934578fff89e79d82fa"
+    },
+    {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/MovieLinkBD.cs3",
         "status": 1,
         "version": 3,
