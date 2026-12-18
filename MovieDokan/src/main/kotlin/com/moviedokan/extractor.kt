@@ -94,7 +94,7 @@ fun sha256Hex(input: String): String {
 
 open class FilepressBase : ExtractorApi() {
     override var name = "Filepress"
-    override var mainUrl = "https://*.filepress.*"
+    override var mainUrl = "filepress"
     override val requiresReferer = false
 
     companion object {
@@ -405,20 +405,12 @@ open class FilepressBase : ExtractorApi() {
     }
 }
 
-class Filepress : FilepressBase()
-
-class FilepressApex : FilepressBase() {
-    override var mainUrl = "https://filepress.*"
-}
-
-// robust handles: match any subdomain and any TLD the brand rotates onto
-class FilepressHandle : FilepressBase() {
-    override var mainUrl = "filepress.*"
-}
-
-class FileBee : FilepressBase() {
+// FileBee runs the same SPA platform; one open base per family is all the
+// plugin registers — loadExtractor routes every domain of the family here
+// (startsWith on bare domains, fuzzy>80 on subdomain mirrors).
+open class FileBeeBase : FilepressBase() {
     override var name = "FileBee"
-    override var mainUrl = "filebee.*"
+    override var mainUrl = "filebee"
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -427,7 +419,7 @@ class FileBee : FilepressBase() {
 
 open class BuzzHeavierBase : ExtractorApi() {
     override var name = "Buzzheavier"
-    override var mainUrl = "buzzheavier.com"
+    override var mainUrl = "buzzheavier"
     override val requiresReferer = false
 
     companion object {
@@ -520,19 +512,13 @@ open class BuzzHeavierBase : ExtractorApi() {
     private val MEDIA_FILTER = Regex("""\.(mkv|mp4|avi|webm|m4v|ts)(\?|$)""", RegexOption.IGNORE_CASE)
 }
 
-class BuzzHeavier : BuzzHeavierBase()
-
-class BuzzHeavierMirror : BuzzHeavierBase() {
-    override var mainUrl = "buzzheavier.*"
-}
-
 // ─────────────────────────────────────────────────────────────
 // VikingFile  (vikingfile.com/f/<id>, vik1ngf1le.online/f/<id>, ...)
 // ─────────────────────────────────────────────────────────────
 
 open class VikingFileBase : ExtractorApi() {
     override var name = "VikingFile"
-    override var mainUrl = "vikingfile.com"
+    override var mainUrl = "vikingfile"
     override val requiresReferer = false
 
     companion object {
@@ -600,17 +586,6 @@ open class VikingFileBase : ExtractorApi() {
             // nothing emitted
         }
     }
-}
-
-class VikingFile : VikingFileBase()
-
-class VikingFileMirror : VikingFileBase() {
-    override var mainUrl = "vikingfile.*"
-}
-
-class VikingFileAlt : VikingFileBase() {
-    override var name = "VikingFile"
-    override var mainUrl = "vik1ngf1le.*"
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -740,8 +715,6 @@ open class GoFileBase : ExtractorApi() {
     }
 
 }
-
-class GoFile : GoFileBase()
 
 // ─────────────────────────────────────────────────────────────
 // XCloud  (xcloud1.space/<id>, xcloud1.sbs/<id>, xcloud.asia/<id> ...)
@@ -1204,10 +1177,10 @@ open class XCloudBase : ExtractorApi() {
 }
 
 /**
- * Single registration for every XCloud domain. loadExtractor matches by
- * startsWith(mainUrl) (xcloud1.space, xcloud1.sbs, xcloud.asia, ...) or by
- * fuzzy host match >80 (new1-new4.xcloud.asia, stream.xcloud.asia, cdn.,
- * www., future rotations), so mainUrl "xcloud" alone routes all of them
- * here — no per-domain extractor classes are needed.
+ * Every XCloud domain routes through the open XCloudBase above (the only
+ * class the plugin registers): loadExtractor matches by startsWith(mainUrl)
+ * (xcloud1.space, xcloud1.sbs, xcloud.asia, ...) or by fuzzy host match >80
+ * (new1-new4.xcloud.asia, stream.xcloud.asia, cdn., www., future rotations),
+ * so mainUrl "xcloud" alone covers all of them — no per-domain classes.
  */
-class XCloud : XCloudBase()
+

@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.DeserializationFeature
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.fasterxml.jackson.module.kotlin.readValue
 import com.lagradost.cloudstream3.SubtitleFile
+import com.lagradost.cloudstream3.amap
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.utils.ExtractorLink
@@ -162,6 +163,10 @@ fun parseSeriesPage(html: String): List<DldokanEpisodeFile> {
  * Emits every working video url of one dldokan file token.
  * Covers all sections the site shows: Instant, Cloud, Fast, GoFile, Buzzheavier,
  * VikingFile, Pixeldrain, Filepress, XCloud and the Online Play m3u8.
+ *
+ * All sections run concurrently and each is isolated in its own runCatching,
+ * so one hung section (XCloud crawl, mirror polling, a Cloudflare block)
+ * can never hold back the links of the others.
  */
 suspend fun emitDldokanFile(
     token: String,
@@ -170,13 +175,15 @@ suspend fun emitDldokanFile(
     subtitleCallback: (SubtitleFile) -> Unit,
     callback: (ExtractorLink) -> Unit
 ) {
-    emitInstant(token, fileNameHint, quality, callback)
-    emitCloud(token, fileNameHint, quality, callback)
-    emitFast(token, fileNameHint, quality, callback)
-    emitMirrors(token, fileNameHint, quality, subtitleCallback, callback)
-    emitFilepress(token, fileNameHint, quality, subtitleCallback, callback)
-    emitXcloud(token, fileNameHint, quality, callback)
-    emitOnlinePlay(token, fileNameHint, callback)
+    listOf(
+        suspend { emitInstant(token, fileNameHint, quality, callback) },
+        suspend { emitCloud(token, fileNameHint, quality, callback) },
+        suspend { emitFast(token, fileNameHint, quality, callback) },
+        suspend { emitMirrors(token, fileNameHint, quality, subtitleCallback, callback) },
+        suspend { emitFilepress(token, fileNameHint, quality, subtitleCallback, callback) },
+        suspend { emitXcloud(token, fileNameHint, quality, callback) },
+        suspend { emitOnlinePlay(token, fileNameHint, callback) }
+    ).amap { runCatching { it.invoke() } }
 }
 
 suspend fun emitLink(
@@ -360,32 +367,46 @@ suspend fun emitMirrors(
     val json = startMirrorTransfer(token) ?: return
     val urls = json["urls"] as? Map<*, *> ?: return
 
-    // GoFile: hand the url to the extractor - it keeps the store link only while
-    // it still serves, otherwise it falls back to the guest-account api flow
-    (urls["gofile"] as? String)?.takeIf { it.startsWith("http") }?.let {
-        runCatching { loadExtractor(unescapeHtml(it), "$DLDOKAN_BIZ/file/$token", subtitleCallback, callback) }
-    }
+    val gofileUrl = (urls["gofile"] as? String)?.takeIf { it.startsWith("http") }
+    val buzzUrl = (urls["buzzheavier"] as? String)?.takeIf { it.startsWith("http") }
+    val vikingUrl = (urls["vikingfile"] as? String)?.takeIf { it.startsWith("http") }
+    val pdUrl = (urls["pixeldrain"] as? String)?.takeIf { it.startsWith("http") }
 
-    // Buzzheavier: page url -> the extractor resolves the htmx download step
-    (urls["buzzheavier"] as? String)?.takeIf { it.startsWith("http") }?.let {
-        runCatching { BuzzHeavier().getUrl(unescapeHtml(it), "$DLDOKAN_BIZ/file/$token", subtitleCallback, callback) }
-    }
-
-    // VikingFile: turnstile-protected page -> WebView based extractor
-    (urls["vikingfile"] as? String)?.takeIf { it.startsWith("http") }?.let {
-        runCatching { VikingFile().getUrl(unescapeHtml(it), "$DLDOKAN_BIZ/file/$token", subtitleCallback, callback) }
-    }
-
-    // Pixeldrain: /u/<id> page -> api file endpoint
-    (urls["pixeldrain"] as? String)?.takeIf { it.startsWith("http") }?.let { pd ->
-        val clean = unescapeHtml(pd)
-        val id = clean.trimEnd('/').substringAfterLast('/')
-        if (clean.contains("pixeldrain")) {
-            emitLink("DLDokan [Pixeldrain]", "https://pixeldrain.com/api/file/$id?download", fileNameHint, quality, callback = callback)
-        } else {
-            emitLink("DLDokan [Pixeldrain]", clean, fileNameHint, quality, callback = callback)
+    // every mirror host resolves concurrently — a slow turnstile or a
+    // Cloudflare block on one host cannot delay the others
+    listOf(
+        // GoFile: hand the url to the extractor - it keeps the store link only
+        // while it still serves, otherwise it falls back to the guest-account api flow
+        suspend {
+            gofileUrl?.let {
+                runCatching { loadExtractor(unescapeHtml(it), "$DLDOKAN_BIZ/file/$token", subtitleCallback, callback) }
+            }
+        },
+        // Buzzheavier: page url -> the extractor resolves the htmx download step
+        suspend {
+            buzzUrl?.let {
+                runCatching { BuzzHeavierBase().getUrl(unescapeHtml(it), "$DLDOKAN_BIZ/file/$token", subtitleCallback, callback) }
+            }
+        },
+        // VikingFile: turnstile-protected page -> WebView based extractor
+        suspend {
+            vikingUrl?.let {
+                runCatching { VikingFileBase().getUrl(unescapeHtml(it), "$DLDOKAN_BIZ/file/$token", subtitleCallback, callback) }
+            }
+        },
+        // Pixeldrain: /u/<id> page -> api file endpoint
+        suspend {
+            pdUrl?.let { pd ->
+                val clean = unescapeHtml(pd)
+                val id = clean.trimEnd('/').substringAfterLast('/')
+                if (clean.contains("pixeldrain")) {
+                    emitLink("DLDokan [Pixeldrain]", "https://pixeldrain.com/api/file/$id?download", fileNameHint, quality, callback = callback)
+                } else {
+                    emitLink("DLDokan [Pixeldrain]", clean, fileNameHint, quality, callback = callback)
+                }
+            }
         }
-    }
+    ).amap { runCatching { it.invoke() } }
 }
 
 /** Filepress: POST {token} -> {link} where link hops onto the current deployment. */
@@ -413,7 +434,7 @@ suspend fun emitFilepress(
         val link = (json?.get("link") as? String)?.takeIf { it.startsWith("http") } ?: return
         val final = runCatching { resolveFinalUrl(unescapeHtml(link), "$DLDOKAN_BIZ/file/$token") }
             .getOrNull() ?: unescapeHtml(link)
-        FileBee().getUrl(final, "$DLDOKAN_BIZ/file/$token", subtitleCallback, callback)
+        FileBeeBase().getUrl(final, "$DLDOKAN_BIZ/file/$token", subtitleCallback, callback)
     }
 }
 
@@ -431,7 +452,7 @@ suspend fun emitXcloud(token: String, fileNameHint: String?, quality: Int?, call
         val location = res.headers["location"] ?: res.headers["Location"]
         if (!location.isNullOrBlank() && location.startsWith("http")) {
             // the landing page crawls itself: streaming iframes + download actions
-            XCloud().getUrl(unescapeHtml(location), "$DLDOKAN_BIZ/file/$token", { }, callback)
+            XCloudBase().getUrl(unescapeHtml(location), "$DLDOKAN_BIZ/file/$token", { }, callback)
         }
     }
 }
