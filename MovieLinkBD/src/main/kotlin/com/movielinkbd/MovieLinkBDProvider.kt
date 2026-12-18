@@ -37,7 +37,12 @@ import java.net.URLEncoder
  * by the path alone: the site serves some series under /movie/ paths.
  *
  * Subtitles: __PD2 subs[] top-level and per episode (label + .vtt url), merged and deduped.
- * Details page: rating (IMDb), plot, year, recommendations - no tags.
+ * Details page: rating (IMDb), plot, year, recommendations - no tags. Backdrop and
+ * title logo come from TMDB (TmdbHelper); the displayed title is never altered,
+ * only the TMDB query is cleaned.
+ * List pages: only the page's own <div class="movie-cards-container"> feed is
+ * parsed - the rail sections below it reuse the same card markup and belong to
+ * other categories, so they must not leak into Recently Updated etc.
  */
 class MovieLinkBD : MainAPI() {
     override var mainUrl = "https://qk7qvg.movielinkbd.cx"
@@ -217,8 +222,18 @@ class MovieLinkBD : MainAPI() {
         }
     }
 
-    private fun parseCards(doc: Document): List<SearchResponse> =
-        doc.select("div.movie-card").mapNotNull { it.toSearchResponse() }
+    /**
+     * Cards of the page's own listing only. Every list page wraps its feed in
+     * one <div class="movie-cards-container">; the rail sections below it
+     * (Top 10 This Week, Movies, Series, Anime Zone, ...) reuse the same
+     * movie-card markup, so parsing the whole document would leak other
+     * categories into Recently Updated and every other list.
+     */
+    private fun parseCards(doc: Document): List<SearchResponse> {
+        val container = doc.selectFirst("div.movie-cards-container")
+            ?: return doc.select("div.movie-card").mapNotNull { it.toSearchResponse() }
+        return container.select("div.movie-card").mapNotNull { it.toSearchResponse() }
+    }
 
     /**
      * Cards of a section like "Also Download": the heading sits in its own wrapper
@@ -444,9 +459,12 @@ class MovieLinkBD : MainAPI() {
             val downloads = doc.select("a[data-dl]").mapNotNull { it.toDownloadButton() }
             val subs = ((ep?.subs ?: emptyList()) + topSubs).distinctBy { it.first }
             val data = buildData(ep?.master, ep?.mp4, pool, subs, ep?.audio ?: emptyList(), downloads, detailUrl = url)
+            // Backdrop + logo from TMDB (title cleaned for the query only)
+            val tmdb = TmdbHelper.artwork(title, year, isMovie = true)
             return newMovieLoadResponse(title, url, TvType.Movie, data) {
                 this.posterUrl = poster
-                this.backgroundPosterUrl = poster
+                this.backgroundPosterUrl = tmdb.backdrop ?: poster
+                this.logoUrl = tmdb.logo
                 this.plot = plot
                 this.score = score
                 this.year = year
@@ -501,9 +519,11 @@ class MovieLinkBD : MainAPI() {
         episodes.sortBy { it.episode }
 
         val tvType = if (path.startsWith("/anime/")) TvType.Anime else TvType.TvSeries
+        val tmdb = TmdbHelper.artwork(title, year, isMovie = false)
         return newTvSeriesLoadResponse(title, url, tvType, episodes) {
             this.posterUrl = poster
-            this.backgroundPosterUrl = poster
+            this.backgroundPosterUrl = tmdb.backdrop ?: poster
+            this.logoUrl = tmdb.logo
             this.plot = plot
             this.score = score
             this.year = year
