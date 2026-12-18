@@ -97,7 +97,7 @@
             "senkuboy0-cyber"
         ],
         "description": "MovieLinkBD provider for movies, series, drama and anime - per-episode streams, direct downloads and subtitles",
-        "fileSize": 38964,
+        "fileSize": 45204,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
         "language": "bn",
         "tvTypes": [
@@ -107,7 +107,7 @@
         ],
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/MovieLinkBD/icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-342fd734ffe2fc6a455664092f3a1a90a7df5ffaf73e9e3eda520a5b62722b37"
+        "fileHash": "sha256-79a792520b3f35f3e267ac178362f17e60da6d3abf90659992642f67d18a53cc"
     },
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/OttBangla.cs3",
