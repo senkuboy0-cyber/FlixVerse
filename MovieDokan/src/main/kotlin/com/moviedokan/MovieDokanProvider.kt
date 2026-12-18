@@ -234,9 +234,12 @@ class MovieDokanProvider : MainAPI() {
                 tokens = emptyMap(),
                 links = cards
             )
+            // Backdrop + logo from TMDB (title cleaned for the query only)
+            val tmdb = TmdbHelper.artwork(title, year, isMovie = true)
             return newMovieLoadResponse(title, url, TvType.Movie, mapper.writeValueAsString(data)) {
                 this.posterUrl = poster
-                this.backgroundPosterUrl = background ?: poster
+                this.backgroundPosterUrl = tmdb.backdrop ?: background ?: poster
+                this.logoUrl = tmdb.logo
                 this.plot = plot
                 this.year = year
                 this.recommendations = recommendations
@@ -316,9 +319,12 @@ class MovieDokanProvider : MainAPI() {
             }
         }.sortedBy { it.episode }
 
+        // Backdrop + logo from TMDB (title cleaned for the query only)
+        val tmdb = TmdbHelper.artwork(title, year, isMovie = false)
         return newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
             this.posterUrl = poster
-            this.backgroundPosterUrl = background ?: poster
+            this.backgroundPosterUrl = tmdb.backdrop ?: background ?: poster
+            this.logoUrl = tmdb.logo
             this.plot = plot
             this.year = year
             this.recommendations = recommendations
@@ -389,18 +395,36 @@ class MovieDokanProvider : MainAPI() {
         if (jobs.isEmpty() && payload.links.isNotEmpty()) {
             payload.links.amap { entry ->
                 val slug = entry.slug ?: return@amap null
-                val chain = resolveLinksChain("$mainUrl/links/$slug/") ?: return@amap null
+                val q = qualityToInt(entry.q)
+                val linksUrl = "$mainUrl/links/$slug/"
+                val doc = runCatching { app.get(linksUrl, referer = mainUrl).document }.getOrNull()
+                val ticket = doc?.selectFirst("a#link")?.attr("abs:href")
+                    ?: doc?.selectFirst("a[href*=linkshield]")?.attr("abs:href")
+
+                // old structure: the ticket goes to fastdokan.top and its views
+                // page carries the direct host buttons - no dldokan token exists
+                // there. movies only: a series batch ticket has no per-episode
+                // mapping, so the buttons would emit the wrong episode
+                if (payload.type == "movie" && ticket?.contains("fastdokan", true) == true) {
+                    val buttons = fastdokanViews(ticket, linksUrl).orEmpty()
+                    buttons.amap { btn ->
+                        runCatching { emitFastdokanHost(btn, subtitleCallback, callback) }
+                    }
+                    return@amap null
+                }
+
+                val chain = dldokanChainFrom(ticket, linksUrl) ?: return@amap null
                 when {
                     chain.contains("/series/") -> {
                         val files = runCatching { parseSeriesPage(app.get(chain, headers = ua).text) }
                             .getOrDefault(emptyList())
                         val target = files.firstOrNull { it.episode == payload.num }
                             ?: files.firstOrNull()
-                        target?.let { Triple(it.fileToken, it.fileName, qualityToInt(entry.q)) }
+                        target?.let { Triple(it.fileToken, it.fileName, q) }
                     }
                     chain.contains("/file/") -> {
                         val token = chain.trimEnd('/').substringAfterLast('/')
-                        Triple(token, payload.fileName, qualityToInt(entry.q))
+                        Triple(token, payload.fileName, q)
                     }
                     else -> null
                 }
