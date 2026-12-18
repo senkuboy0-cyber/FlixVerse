@@ -740,15 +740,20 @@ class GoFile : GoFileBase()
 // ─────────────────────────────────────────────────────────────
 // XCloud  (xcloud1.space/<id>, new*.xcloud.asia/<id>, xcloud1.sbs/<id> ...)
 //
-// 2026-12 landing layout (verified against a live capture):
-//   "Generate Direct Download Link"  -> https://<other-host>/<id>?token=...  (server list)
-//   <a href="/stream_<id>">          -> watch page
-//   <a href="/subtitle_<id>?token=.."> -> subtitle file
-//   div#aiPlayerBlock                -> /redirect/<token> mirror buttons (hidden)
-//   <iframe src="/cgi/<id>" 0x0>     -> cloudflare clearance helper, NOT a player
-// The server list page holds the streaming iframe + Download buttons whose
-// hrefs 302 onto the presigned direct files. The old crawl is kept as a
-// fallback for deployments without the generate button.
+// 2026-12 layout (verified against live page captures):
+//   landing:
+//     Download [20GBPS] / [Cloud] / [10Gbps] / [GoFile] / [Odin] / [Telegram]
+//       -> /redirect/<...> and /redirect/cloud(2)/<token>, each 302s onto the
+//          presigned direct file (r2 / wasabi)
+//     "Generate Direct Download Link" -> https://<other-host>/<id>?token=...
+//     <a href="/stream_<id>">  -> the video player page
+//     <a href="/subtitle_<id>?token=.."> -> subtitle file
+//     <iframe src="/cgi/<id>" 0x0> -> cloudflare clearance helper, NOT a player
+//   stream player page (/stream_<id>):
+//     window.__XCLOUD_PLAYER__ = { mediaId, primaryUrl: "/redirect/cloud/..",
+//       wasabiUrl: "/redirect/cloud2/..", hlsUrl, extLabel, rawSubs: [...] }
+//     <video id="video" src="/redirect/cloud/..">
+//     -> the same redirect endpoints; resolve with HEAD and emit.
 // ─────────────────────────────────────────────────────────────
 
 open class XCloudBase : ExtractorApi() {
@@ -763,12 +768,19 @@ open class XCloudBase : ExtractorApi() {
         )
 
         private val STORAGE_FILTER = Regex(
-            """https?://[^\s"'<>\\]+(r2\.dev|r2\.cloudflarestorage\.com|googleusercontent\.com)[^\s"'<>\\]*""",
+            """https?://[^\s"'<>\\]+(r2\.dev|r2\.cloudflarestorage\.com|googleusercontent\.com|wasabisys\.com)[^\s"'<>\\]*""",
             RegexOption.IGNORE_CASE
         )
 
         private val HLS_VAR = Regex("""(?:__HLS_SOURCES|streamSrc|DEFAULT_URL|sourceUrl|videoUrl|fileUrl)\s*[:=]\s*["']([^"']+)["']""")
         private val HLS_ARRAY = Regex("""__HLS_SOURCES\s*=\s*(\[[^\]]*\])""")
+
+        // stream player config: window.__XCLOUD_PLAYER__ = { primaryUrl, wasabiUrl, hlsUrl, ... }
+        private val PLAYER_CONFIG = Regex("""__XCLOUD_PLAYER__\s*=\s*\{([\s\S]*?)\};""")
+        private val PLAYER_PRIMARY = Regex("""primaryUrl\s*:\s*"([^"]+)"""")
+        private val PLAYER_WASABI = Regex("""wasabiUrl\s*:\s*"([^"]+)"""")
+        private val PLAYER_HLS = Regex("""hlsUrl\s*:\s*"([^"]+)""")
+        private val VIDEO_SRC = Regex("""<video[^>]*\ssrc="([^"]+)"""")
 
         // ads, site chrome and the cloudflare helper iframe: never crawl these
         private val SKIP_FILTER = Regex(
@@ -808,6 +820,9 @@ open class XCloudBase : ExtractorApi() {
             // raw scan of the landing itself
             emitFoundUrls(html, "XCloud", finalUrl, callback, onlyStorage = false)
 
+            // some deployments embed the player config directly in the landing
+            emitPlayerLinks(html, finalUrl, callback)
+
             // every download-ish action of one page (buttons + mirror links)
             suspend fun crawlActions(page: org.jsoup.nodes.Document, pageUrl: String, budget: Int) {
                 page.select("a[href]").mapNotNull { a ->
@@ -833,10 +848,12 @@ open class XCloudBase : ExtractorApi() {
                                 href.contains("/redirect/", true) || href.contains("/apis/", true) ->
                                     resolveDirect(href, pageUrl, text, callback)
 
-                                // watch / preview pages hold the player markup
+                                // the video player page: parse __XCLOUD_PLAYER__
                                 href.contains("/stream_", true) || href.contains("/preview_", true) -> {
-                                    val body = app.get(href, referer = pageUrl, timeout = 60).text
-                                    emitFoundUrls(body, "XCloud Stream", pageUrl, callback, onlyStorage = false)
+                                    val res = app.get(href, referer = pageUrl, timeout = 60)
+                                    val resUrl = res.url.takeIf { it.startsWith("http") } ?: href
+                                    emitPlayerLinks(res.text, resUrl, callback)
+                                    emitFoundUrls(res.text, "XCloud Stream", resUrl, callback, onlyStorage = false)
                                 }
 
                                 // generic actions: XHR like the page does
@@ -880,8 +897,9 @@ open class XCloudBase : ExtractorApi() {
                         .take(2)
                         .forEach { iframe ->
                             runCatching {
-                                val ihtml = app.get(iframe, referer = listUrl, timeout = 60).text
-                                emitFoundUrls(ihtml, "XCloud Stream", listUrl, callback, onlyStorage = false)
+                                val ires = app.get(iframe, referer = listUrl, timeout = 60)
+                                emitPlayerLinks(ires.text, ires.url.takeIf { it.startsWith("http") } ?: iframe, callback)
+                                emitFoundUrls(ires.text, "XCloud Stream", listUrl, callback, onlyStorage = false)
                             }
                         }
 
@@ -891,6 +909,51 @@ open class XCloudBase : ExtractorApi() {
         } catch (_: Exception) {
             // nothing emitted
         }
+    }
+
+    /**
+     * Video player page (/stream_<id>): the config block is
+     *   window.__XCLOUD_PLAYER__ = { mediaId, primaryUrl: "/redirect/cloud/..",
+     *     wasabiUrl: "/redirect/cloud2/..", hlsUrl, extLabel, rawSubs: [...] }
+     *   <video id="video" src="/redirect/cloud/..">
+     * The redirect paths 302 onto the presigned direct files. Every value is
+     * resolved with HEAD and emitted; the raw redirect url is emitted as-is
+     * when the chain cannot be captured, so playback can still follow it.
+     */
+    private suspend fun emitPlayerLinks(html: String, pageUrl: String, callback: (ExtractorLink) -> Unit) {
+        val un = html.replace("\\/", "/")
+        val block = PLAYER_CONFIG.find(un)?.groupValues?.get(1) ?: un
+
+        val videoSrc = VIDEO_SRC.find(un)?.groupValues?.get(1)
+        val targets = listOfNotNull(
+            PLAYER_PRIMARY.find(block)?.groupValues?.get(1)?.let { Triple("Cloud", it, false) },
+            PLAYER_WASABI.find(block)?.groupValues?.get(1)?.let { Triple("20GBPS", it, false) },
+            PLAYER_HLS.find(block)?.groupValues?.get(1)?.takeIf { it.isNotBlank() }?.let { Triple("HLS", it, true) },
+            videoSrc?.let { Triple("Direct", it, false) }
+        )
+            .map { (label, path, hls) -> Triple(label, absolutePath(path, pageUrl), hls) }
+            .filter { (_, url, _) -> url.startsWith("http") && !SKIP_FILTER.containsMatchIn(url) }
+            .distinctBy { it.second }
+
+        for ((label, path, hls) in targets) {
+            runCatching {
+                val target = runCatching { resolveFinalUrl(path, pageUrl) }.getOrNull() ?: path
+                val linkType = if (hls || target.contains(".m3u8", true)) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+                callback.invoke(
+                    newExtractorLink("XCloud [$label]", "XCloud [$label]", target, linkType) {
+                        this.quality = getIndexQuality(target)
+                        this.headers = mapOf("Referer" to pageUrl)
+                    }
+                )
+            }
+        }
+    }
+
+    /** resolve a relative player path ("/redirect/cloud/..") against the page url */
+    private fun absolutePath(path: String, baseUrl: String): String = when {
+        path.startsWith("http") -> path
+        path.startsWith("/") -> getBaseUrl(baseUrl) + path
+        else -> baseUrl.trimEnd('/') + "/" + path
     }
 
     /**
