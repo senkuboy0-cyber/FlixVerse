@@ -29,9 +29,15 @@ import java.net.URLEncoder
  * Instant Cloud, mirrors, GP promo, Telegram). GP promo rows redirect to an ad page and
  * Telegram rows open a bot, so they can never yield a file; every other row is followed
  * (2 gateway levels deep, One Click chains) and every direct url (fsl-cdn /d/, /p/,
- * .mp4/.mkv) found on the way is emitted, labelled with the section name.
+ * .mp4/.mkv) found on the way is emitted as "MovieLinkBD • <quality> • <Section>"
+ * (Fsl / Fast Cloud / Super Fast / MP4 / mirror names). If every gateway token has
+ * expired (LINK-INVALID), the detail page is re-fetched once for fresh tokens.
+ *
+ * Movie vs series is decided by page content (episode cards / player episodes), never
+ * by the path alone: the site serves some series under /movie/ paths.
  *
  * Subtitles: __PD2 subs[] top-level and per episode (label + .vtt url), merged and deduped.
+ * Details page: rating (IMDb), plot, year, recommendations - no tags.
  */
 class MovieLinkBD : MainAPI() {
     override var mainUrl = "https://qk7qvg.movielinkbd.cx"
@@ -289,6 +295,17 @@ class MovieLinkBD : MainAPI() {
         }
     }
 
+    /** Same as namedUrls but for the compact arrays buildData() writes (keys "l"/"u"). */
+    private fun compactNamedUrls(node: JsonNode?, key: String): List<Pair<String, String>> {
+        val array = node?.get(key) ?: return emptyList()
+        return array.mapNotNull { entry ->
+            if (entry == null || !entry.isObject) return@mapNotNull null
+            val label = entry.get("l")?.asText(null) ?: return@mapNotNull null
+            val url = entry.get("u")?.asText(null)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            label to url
+        }
+    }
+
     private data class PlayerEpisode(
         val label: String,
         val number: Int,
@@ -321,11 +338,15 @@ class MovieLinkBD : MainAPI() {
         pool: List<String>,
         subs: List<Pair<String, String>>,
         audio: List<Pair<String, String>>,
-        downloads: List<Pair<String, String>>
+        downloads: List<Pair<String, String>>,
+        detailUrl: String? = null,
+        episodeNumber: Int = -1
     ): String {
         val node = mapper.createObjectNode()
         node.put("m", master ?: "")
         node.put("p", mp4 ?: "")
+        node.put("u", detailUrl ?: "")
+        node.put("e", episodeNumber)
         val poolArray = node.putArray("hp")
         pool.forEach { poolArray.add(it) }
         val subArray = node.putArray("s")
@@ -387,13 +408,6 @@ class MovieLinkBD : MainAPI() {
             ?.let { Regex("""([0-9]+(?:\.[0-9]+)?)\s*/\s*10""").find(it)?.groupValues?.get(1) }
             ?.let { Score.from10(it) }
 
-        val tags = infoLines.firstOrNull { it.contains("Genre", true) }
-            ?.substringAfter("Genre:", "")
-            ?.split(",")
-            ?.map { it.trim() }
-            ?.filter { it.isNotEmpty() }
-            ?.takeIf { it.isNotEmpty() }
-
         val year = Regex("""\((\d{4})\)""").find(title)?.groupValues?.get(1)?.toIntOrNull()
             ?: infoLines.firstOrNull { it.contains("Released", true) }
                 ?.let { Regex("""(19|20)\d{2}""").find(it)?.value?.toIntOrNull() }
@@ -412,19 +426,30 @@ class MovieLinkBD : MainAPI() {
         // Subtitles exist both at top level and per episode; keep both, deduped by url
         val topSubs = namedUrls(pd2, "subs")
 
-        if (path.startsWith("/movie/")) {
+        // The site serves some series under /movie/ paths (e.g. Gopal Bhar S02), so the
+        // path alone cannot decide movie vs series: prefer the page's own episode signals.
+        val cards = doc.select("div.ep-card").mapNotNull { it.toEpisodeCard() }
+        val playerEps = parsePlayerEpisodes(pd2)
+        val isSeries = when {
+            cards.isNotEmpty() -> true
+            playerEps.size > 1 -> true
+            playerEps.size == 1 && (playerEps[0].number > 0 || !playerEps[0].label.equals("Movie", true)) -> true
+            path.startsWith("/movie/") -> false
+            else -> true
+        }
+
+        if (!isSeries) {
             // Movie pages have exactly one player entry (label "Movie") and plain buttons
-            val ep = parsePlayerEpisodes(pd2).firstOrNull()
+            val ep = playerEps.firstOrNull()
             val downloads = doc.select("a[data-dl]").mapNotNull { it.toDownloadButton() }
-            val subs = ((ep?.subs ?: emptyList()) + topSubs).distinctBy { it.second }
-            val data = buildData(ep?.master, ep?.mp4, pool, subs, ep?.audio ?: emptyList(), downloads)
+            val subs = ((ep?.subs ?: emptyList()) + topSubs).distinctBy { it.first }
+            val data = buildData(ep?.master, ep?.mp4, pool, subs, ep?.audio ?: emptyList(), downloads, detailUrl = url)
             return newMovieLoadResponse(title, url, TvType.Movie, data) {
                 this.posterUrl = poster
                 this.backgroundPosterUrl = poster
                 this.plot = plot
                 this.score = score
                 this.year = year
-                this.tags = tags
                 this.recommendations = recs
             }
         }
@@ -434,9 +459,7 @@ class MovieLinkBD : MainAPI() {
         // player carries number/num_end. Combined episodes ("Episode 1227-1228")
         // match on the shared start number. Some numbers exist only as a card
         // (download-only) or only in the player - both are kept.
-        val cards = doc.select("div.ep-card").mapNotNull { it.toEpisodeCard() }
         val downloadsByNumber = cards.associate { it.number to it.buttons }
-        val playerEps = parsePlayerEpisodes(pd2)
         val episodes = ArrayList<Episode>()
         val covered = HashSet<Int>()
 
@@ -446,10 +469,14 @@ class MovieLinkBD : MainAPI() {
                 e.numEnd > e.number -> e.label.ifBlank { "Episode ${e.number}-${e.numEnd}" }
                 else -> e.label.ifBlank { "Episode ${e.number}" }
             }
-            val subs = (e.subs + topSubs).distinctBy { it.second }
+            val subs = (e.subs + topSubs).distinctBy { it.first }
             episodes.add(
                 newEpisode(
-                    buildData(e.master, e.mp4, pool, subs, e.audio, downloadsByNumber[e.number] ?: emptyList())
+                    buildData(
+                        e.master, e.mp4, pool, subs, e.audio,
+                        downloadsByNumber[e.number] ?: emptyList(),
+                        detailUrl = url, episodeNumber = e.number
+                    )
                 ) {
                     this.name = name
                     this.episode = e.number
@@ -461,7 +488,9 @@ class MovieLinkBD : MainAPI() {
         cards.forEach { card ->
             if (card.number in covered) return@forEach
             episodes.add(
-                newEpisode(buildData(null, null, pool, emptyList(), emptyList(), card.buttons)) {
+                newEpisode(
+                    buildData(null, null, pool, emptyList(), emptyList(), card.buttons, detailUrl = url, episodeNumber = card.number)
+                ) {
                     this.name = card.name
                     this.episode = card.number
                     this.season = 1
@@ -478,7 +507,6 @@ class MovieLinkBD : MainAPI() {
             this.plot = plot
             this.score = score
             this.year = year
-            this.tags = tags
             this.recommendations = recs
         }
     }
@@ -508,15 +536,20 @@ class MovieLinkBD : MainAPI() {
         return ext in setOf("mp4", "mkv", "webm")
     }
 
+    /** A direct file url plus the data-btn of the anchor it was found on (if any). */
+    private data class DirectFile(val url: String, val anchorBtn: String?)
+
     /** Every direct file url reachable from a download section page (anchors first, raw source fallback). */
-    private fun directVideoUrls(doc: Document): List<String> {
-        val out = LinkedHashSet<String>()
+    private fun directFileLinks(doc: Document): List<DirectFile> {
+        val out = LinkedHashMap<String, String?>()
         doc.select("a[href]").forEach { a ->
             val href = a.attr("abs:href")
-            if (isDirectFileUrl(href)) out.add(href)
+            if (isDirectFileUrl(href) && href !in out) {
+                out[href] = a.attr("data-btn").trim().takeIf { it.isNotBlank() }
+            }
         }
-        Regex("""https://fsl-cdn[^"'<>\s\\]+""").findAll(doc.outerHtml()).forEach { out.add(it.value) }
-        return out.toList()
+        Regex("""https://fsl-cdn[^"'<>\s\\]+""").findAll(doc.outerHtml()).forEach { out.putIfAbsent(it.value, null) }
+        return out.map { DirectFile(it.key, it.value) }
     }
 
     /** Human label for a gateway row: prefer data-btn ("FSL - FASTEST DOWNLOAD"), else data-host. */
@@ -532,6 +565,24 @@ class MovieLinkBD : MainAPI() {
         return text.contains("TELEGRAM") || text.contains("GOOGLE সার্ভার") || text.contains("GP ")
     }
 
+    /** Short section name shown in the link label after the quality, e.g. "MovieLinkBD • ... • Fsl". */
+    private fun sectionLabel(host: String, rowBtn: String, anchorBtn: String?, index: Int): String = when {
+        host.contains("fsl") -> "Fsl"
+        host.contains("mp4") -> "MP4"
+        host.contains("oneclick") -> when (index) {
+            0 -> "Fast Cloud"
+            1 -> "Super Fast"
+            else -> "Fast Cloud ${index + 1}"
+        }
+        host.contains("instantcloud") -> "Fast Cloud"
+        host.startsWith("mirror-") -> host.removePrefix("mirror-").replace(Regex("[-_]?entry$"), "")
+            .replaceFirstChar { it.uppercase() }
+        host.contains("xcloud") -> "XCloud"
+        anchorBtn != null -> anchorBtn.take(24)
+        host.isNotBlank() -> host.replaceFirstChar { it.uppercase() }
+        else -> rowBtn.take(24)
+    }
+
     /**
      * Walk every download section of a /file/<token> gateway and emit a link for each
      * direct file url found. The site rotates which sections it serves (FSL, ONE CLICK
@@ -539,45 +590,58 @@ class MovieLinkBD : MainAPI() {
      * pages can chain one more gateway level deep, so rows are followed generically:
      * every row that is not a GP promo or a Telegram deep link is visited (2 levels),
      * and all direct urls on each page are collected and deduped.
+     *
+     * @return the number of links emitted (0 when the gateway served nothing usable,
+     * e.g. an expired LINK-INVALID page).
      */
     private suspend fun resolveDownloadSections(
         token: String,
         qualityLabel: String,
         callback: (ExtractorLink) -> Unit
-    ) {
+    ): Int {
         val seen = HashSet<String>()
+        var emitted = 0
         suspend fun emit(url: String, section: String) {
             if (!seen.add(url)) return
-            val suffix = if (section.isBlank()) "" else " · $section"
+            emitted++
+            val suffix = if (section.isBlank()) "" else " • $section"
             callback(
-                newExtractorLink(name, "Download $qualityLabel$suffix", url, ExtractorLinkType.VIDEO) {
-                    this.quality = getQualityFromName(qualityLabel)
+                newExtractorLink(name, "MovieLinkBD • $qualityLabel$suffix", url, ExtractorLinkType.VIDEO) {
+                    this.quality = Regex("""(\d{3,4})p""").find(qualityLabel)?.groupValues?.get(1)?.toIntOrNull()
+                        ?: if (qualityLabel.contains("4K", true)) 2160 else getQualityFromName(qualityLabel)
                     this.referer = activeBase ?: mainUrl
                 }
             )
         }
         try {
-            val gateway = requestDoc(token) ?: return
-            directVideoUrls(gateway).forEach { emit(it, "") }
+            val gateway = requestDoc(token) ?: return 0
+            directFileLinks(gateway).forEachIndexed { i, f -> emit(f.url, sectionLabel("", "Download", f.anchorBtn, i)) }
             val rows = gateway.select("a.dlh-arow").filter { !it.isSkippableRow() }.take(6)
             for (row in rows) {
                 val href = row.attr("href")
                 if (!href.startsWith("/file/")) continue
-                val section = row.rowLabel()
+                val host = row.attr("data-host").lowercase()
+                val rowBtn = row.rowLabel()
                 val hop = requestDoc(href) ?: continue
-                directVideoUrls(hop).forEach { emit(it, section) }
+                directFileLinks(hop).forEachIndexed { i, f ->
+                    emit(f.url, sectionLabel(host, rowBtn, f.anchorBtn, i))
+                }
                 // chained gateways (e.g. One Click -> page with its own rows)
                 val nested = hop.select("a.dlh-arow").filter { !it.isSkippableRow() }.take(6)
                 for (inner in nested) {
                     val href2 = inner.attr("href")
                     if (!href2.startsWith("/file/")) continue
+                    val innerHost = inner.attr("data-host").lowercase()
                     val innerHop = requestDoc(href2) ?: continue
-                    directVideoUrls(innerHop).forEach { emit(it, inner.rowLabel()) }
+                    directFileLinks(innerHop).forEachIndexed { i, f ->
+                        emit(f.url, sectionLabel(innerHost, inner.rowLabel(), f.anchorBtn, i))
+                    }
                 }
             }
         } catch (_: Exception) {
             // download sections are best-effort; streams still work without them
         }
+        return emitted
     }
 
     /** Fallback when the data payload is a detail page url instead of JSON. */
@@ -681,22 +745,47 @@ class MovieLinkBD : MainAPI() {
         val master = node.get("m")?.asText(null)?.takeIf { it.isNotBlank() }
         val mp4 = node.get("p")?.asText(null)?.takeIf { it.isNotBlank() }
         val pool = node.get("hp")?.map { it.asText("") }?.filter { it.isNotBlank() } ?: emptyList()
-        val subs = namedUrls(node, "s")
-        val audio = namedUrls(node, "a")
+        // buildData stores subs/audio with compact keys ("l"/"u")
+        val subs = compactNamedUrls(node, "s")
+        val audio = compactNamedUrls(node, "a")
         val downloads = node.get("d")?.mapNotNull { entry ->
             if (entry == null || !entry.isObject) return@mapNotNull null
             val quality = entry.get("q")?.asText(null) ?: return@mapNotNull null
             val token = entry.get("t")?.asText(null)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
             quality to token
         } ?: emptyList()
+        val detailUrl = node.get("u")?.asText(null)?.takeIf { it.isNotBlank() }
+        val episodeNumber = node.get("e")?.asInt(-1) ?: -1
 
         emitStreams(master, mp4, pool, subs, audio, null, subtitleCallback, callback)
 
         // Resolve every download section in parallel; each quality button can expose
         // several direct urls (FSL / One Click / MP4 / mirrors) and every one of them
         // is emitted. GP promo and Telegram rows are skipped inside the resolver.
+        val emitted = java.util.concurrent.atomic.AtomicInteger(0)
         downloads.amap { (qualityLabel, token) ->
-            resolveDownloadSections(token, qualityLabel, callback)
+            emitted.addAndGet(resolveDownloadSections(token, qualityLabel, callback))
+        }
+
+        // Download gateway tokens are short-lived. If nothing resolved (e.g. the app
+        // sat on the details page for a while and every gateway now answers
+        // LINK-INVALID), re-fetch the detail page for fresh tokens and retry once.
+        if (emitted.get() == 0 && detailUrl != null) {
+            try {
+                val freshDoc = requestDoc(pathOf(detailUrl)) ?: return true
+                val freshButtons: List<Pair<String, String>> = if (episodeNumber >= 0) {
+                    freshDoc.select("div.ep-card")
+                        .mapNotNull { it.toEpisodeCard() }
+                        .firstOrNull { it.number == episodeNumber }?.buttons
+                        ?: freshDoc.select("a[data-dl]").mapNotNull { it.toDownloadButton() }
+                } else {
+                    freshDoc.select("a[data-dl]").mapNotNull { it.toDownloadButton() }
+                }
+                freshButtons.amap { (qualityLabel, token) ->
+                    resolveDownloadSections(token, qualityLabel, callback)
+                }
+            } catch (_: Exception) {
+            }
         }
         return true
     }
