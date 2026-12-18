@@ -6,6 +6,7 @@ import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.fasterxml.jackson.module.kotlin.readValue
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.app
+import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.loadExtractor
@@ -19,18 +20,23 @@ import kotlinx.coroutines.delay
 //           window.__HLS_SOURCES = [{q, url: dldokan.biz/hls.php?token=..&e=..&s=..}]
 //           and window.__DLDOKAN = {..., subs:[{l, lang, src}]}. The hls.php
 //           url answers &status=1 with {state, url} -> direct R2 m3u8.
-// Tokens  : the hls.php token IS the dldokan file token of the same quality
-//           (verified: /links/<slug> -> linkshield -> dldokan /file/<same token>).
-//           Every download section therefore works directly with those tokens:
-//             Instant Download  GET  /download/instant.php?token=      -> page with pub-*.r2.dev direct file
-//             Cloud Download    GET  /download/fastcloud.php?token=    -> page with R2 / presigned S3 url
-//             Fast Download     POST /download/fastdl.php?go=1&token=  -> {url} -> page with googleusercontent link
-//             GoFile/Buzz/Viking/Pixel
-//                               POST /download/pixeldrain.php?token=   (ajax_action=start_transfer)
-//                                                                      -> {urls:{gofile,buzzheavier,vikingfile,pixeldrain}}
-//             Filepress         POST /includes/filepress.php {token}   -> {link} (filebee 301-hops)
-//             XCloud            POST /file/<token> (xcloud_api=1)      -> 302 xcloud landing
-//             Online Play       GET  /download/player1.php?token=      -> page with DEFAULT_URL m3u8
+// Tokens  : the hls.php token IS the dldokan file token of the same quality.
+//           The file page (/file/<token>) wires one section per host:
+//             Instant Download  GET  /download/instant.php?token=  -> page with pub-*.r2.dev direct file
+//             Cloud Download    GET  /download/fastcloud.php?token= -> Direct Download (r2.dev) +
+//                                                                   One Click Download (presigned S3)
+//             Fast Download     POST /download/fastdl.php?go=1&token= -> {url} -> landing page with
+//                                                                   googleusercontent link
+//             GoFile            GET  /download/gofile.php?token=    -> ajax page
+//             Buzzheavier       GET  /download/buzzheavier.php?token=
+//             VikingFile        GET  /download/vikingfile.php?token=
+//             Pixeldrain        GET  /download/pixeldrain.php?token=
+//             Filepress         POST /includes/filepress.php {token} -> {link} (filebee hop)
+//             XCloud            POST /file/<token> (xcloud_api=1)    -> 302 xcloud landing
+//             Online Play       GET  /download/player1.php?token=    -> DEFAULT_URL m3u8 (+ FAST file)
+//           Every mirror ajax page answers POST ajax_action=start_transfer with
+//           {urls:{gofile,buzzheavier,vikingfile,pixeldrain}, jobId}; a non-empty
+//           jobId is polled with ajax_action=job_status until the urls are ready.
 // Series  : /links/<slug> -> linkshield -> dldokan /series/<token> holding one
 //           .file-card per episode with .tag.season-tag / .tag.episode-tag and a
 //           per-episode /file/<token> download button.
@@ -69,6 +75,10 @@ data class DldokanEpisodeFile(
 // dldokan hosts: the .com file pages 301 the section endpoints onto .biz
 const val DLDOKAN_COM = "https://dldokan.com"
 const val DLDOKAN_BIZ = "https://dldokan.biz"
+
+/** browser UA used for every plain request of this plugin */
+const val DLDOKAN_UA =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 
 /** html entity unescape used by the theme pages (&#038; &amp; &quot;) */
 fun unescapeHtml(text: String): String {
@@ -181,57 +191,95 @@ suspend fun emitLink(
     callback.invoke(
         newExtractorLink(label, label, url, ExtractorLinkType.VIDEO) {
             this.quality = q
-            referer?.let { this.headers = mapOf("Referer" to it) }
+            this.headers = buildMap {
+                put("User-Agent", DLDOKAN_UA)
+                referer?.let { put("Referer", it) }
+            }
         }
     )
+}
+
+/** GET a dldokan section page; .com 301s onto .biz, Cloudflare may challenge */
+private suspend fun fetchSectionPage(url: String, referer: String): String? {
+    return runCatching {
+        app.get(url, headers = mapOf("User-Agent" to DLDOKAN_UA), referer = referer, timeout = 60).text
+    }.getOrElse {
+        runCatching {
+            app.get(url, headers = mapOf("User-Agent" to DLDOKAN_UA), referer = referer, timeout = 60, interceptor = CloudflareKiller()).text
+        }.getOrNull()
+    }
 }
 
 /** Instant Download: the landing page embeds the direct pub-*.r2.dev file url. */
 suspend fun emitInstant(token: String, fileNameHint: String?, quality: Int?, callback: (ExtractorLink) -> Unit) {
     runCatching {
-        val html = app.get(
-            "$DLDOKAN_COM/download/instant.php?token=$token",
-            referer = "$DLDOKAN_COM/file/$token"
-        ).text
+        val html = fetchSectionPage(
+            "$DLDOKAN_BIZ/download/instant.php?token=$token",
+            "$DLDOKAN_BIZ/file/$token"
+        ) ?: return
+
         Regex("""https://[a-z0-9-]+\.r2\.dev/[^"'<>\s]+""").find(html)?.value?.let {
             emitLink("DLDokan [Instant]", unescapeHtml(it), fileNameHint, quality, callback = callback)
         }
     }
 }
 
-/** Cloud Download: page carries the pub-*.r2.dev url and/or a presigned R2 S3 url. */
+/**
+ * Cloud Download: the page carries two actions.
+ * Direct Download -> pub-*.r2.dev direct file (always emitted).
+ * One Click Download -> presigned r2.cloudflarestorage url that expires within
+ * minutes, so it is probed first and skipped when the signature already died.
+ */
 suspend fun emitCloud(token: String, fileNameHint: String?, quality: Int?, callback: (ExtractorLink) -> Unit) {
     runCatching {
-        val html = app.get(
-            "$DLDOKAN_COM/download/fastcloud.php?token=$token",
-            referer = "$DLDOKAN_COM/file/$token"
-        ).text
-        val found = mutableSetOf<String>()
-        Regex("""https://[a-z0-9-]+\.r2\.dev/[^"'<>\s]+""").findAll(html)
-            .forEach { found.add(unescapeHtml(it.value)) }
-        Regex("""https://[a-z0-9.-]+\.r2\.cloudflarestorage\.com/[^"'<>\s]+""").findAll(html)
-            .forEach { found.add(unescapeHtml(it.value)) }
-        found.forEachIndexed { i, url ->
-            val tag = if (found.size > 1) "DLDokan [Cloud ${i + 1}]" else "DLDokan [Cloud]"
+        val html = fetchSectionPage(
+            "$DLDOKAN_BIZ/download/fastcloud.php?token=$token",
+            "$DLDOKAN_BIZ/file/$token"
+        ) ?: return
+
+        val r2 = Regex("""https://[a-z0-9-]+\.r2\.dev/[^"'<>\s]+""").findAll(html)
+            .map { unescapeHtml(it.value) }
+            .distinct()
+            .toList()
+        val s3 = Regex("""https://[a-z0-9.-]+\.r2\.cloudflarestorage\.com/[^"'<>\s]+""").findAll(html)
+            .map { unescapeHtml(it.value) }
+            .distinct()
+            .toList()
+
+        r2.forEachIndexed { i, url ->
+            val tag = if (r2.size > 1) "DLDokan [Cloud ${i + 1}]" else "DLDokan [Cloud]"
             emitLink(tag, url, fileNameHint, quality, callback = callback)
+        }
+
+        for (url in s3) {
+            val alive = runCatching {
+                val res = app.head(url, headers = mapOf("User-Agent" to DLDOKAN_UA), timeout = 15000)
+                res.code in 200..299
+            }.getOrDefault(false)
+            if (alive) emitLink("DLDokan [Cloud OneClick]", url, fileNameHint, quality, callback = callback)
         }
     }
 }
 
 /**
  * Fast Download: POST fastdl.php returns {url} pointing to a landing page whose
- * #dl anchor holds the direct googleusercontent (Drive serve) link.
+ * anchor holds the direct googleusercontent (Drive serve) link.
  */
 suspend fun emitFast(token: String, fileNameHint: String?, quality: Int?, callback: (ExtractorLink) -> Unit) {
     runCatching {
         val json = app.post(
             "$DLDOKAN_BIZ/download/fastdl.php?go=1&token=$token",
-            referer = "$DLDOKAN_COM/file/$token",
-            headers = mapOf("X-Requested-With" to "XMLHttpRequest")
+            referer = "$DLDOKAN_BIZ/file/$token",
+            headers = mapOf(
+                "X-Requested-With" to "XMLHttpRequest",
+                "User-Agent" to DLDOKAN_UA
+            ),
+            timeout = 70
         ).parsedSafe<Map<String, Any?>>()
 
-        val landing = (json?.get("url") as? String)?.takeIf { it.startsWith("http") } ?: return
-        val html = app.get(landing, referer = "$DLDOKAN_COM/file/$token").text
+        val landing = ((json?.get("url") as? String) ?: (json?.get("download_url") as? String))
+            ?.takeIf { it.startsWith("http") } ?: return
+        val html = app.get(landing, headers = mapOf("User-Agent" to DLDOKAN_UA), referer = "$DLDOKAN_BIZ/file/$token", timeout = 60).text
         Regex("""https://video-downloads\.googleusercontent\.com/[^"'<>\s]+""").find(html)?.value?.let {
             emitLink("DLDokan [Fast]", unescapeHtml(it), fileNameHint, quality, callback = callback)
         }
@@ -245,9 +293,49 @@ suspend fun emitFast(token: String, fileNameHint: String?, quality: Int?, callba
 }
 
 /**
- * One AJAX call answers for the four mirror hosts at once
- * (gofile direct/page, buzzheavier, vikingfile, pixeldrain).
+ * The four mirror hosts answer through one ajax endpoint
+ * (each /download/<host>.php page posts ajax_action=start_transfer and, when a
+ * fresh transfer is queued, ajax_action=job_status is polled until ready).
  */
+private suspend fun startMirrorTransfer(token: String): Map<String, Any?>? {
+    val json = runCatching {
+        app.post(
+            "$DLDOKAN_BIZ/download/pixeldrain.php?token=$token",
+            referer = "$DLDOKAN_BIZ/download/pixeldrain.php?token=$token",
+            data = mapOf("ajax_action" to "start_transfer"),
+            headers = mapOf(
+                "X-Requested-With" to "XMLHttpRequest",
+                "User-Agent" to DLDOKAN_UA
+            ),
+            timeout = 70
+        ).parsedSafe<Map<String, Any?>>()
+    }.getOrNull() ?: return null
+
+    // a fresh transfer comes back with a job id, poll it like the page does
+    val jobId = json.get("jobId") as? String
+    if (!jobId.isNullOrBlank()) {
+        repeat(10) {
+            delay(3000)
+            val status = runCatching {
+                app.post(
+                    "$DLDOKAN_BIZ/download/pixeldrain.php?token=$token",
+                    referer = "$DLDOKAN_BIZ/download/pixeldrain.php?token=$token",
+                    data = mapOf("ajax_action" to "job_status", "job" to jobId),
+                    headers = mapOf(
+                        "X-Requested-With" to "XMLHttpRequest",
+                        "User-Agent" to DLDOKAN_UA
+                    ),
+                    timeout = 70
+                ).parsedSafe<Map<String, Any?>>()
+            }.getOrNull()
+
+            val urls = status?.get("urls") as? Map<*, *>
+            if (urls?.isNotEmpty() == true) return status
+        }
+    }
+    return json
+}
+
 suspend fun emitMirrors(
     token: String,
     fileNameHint: String?,
@@ -255,49 +343,38 @@ suspend fun emitMirrors(
     subtitleCallback: (SubtitleFile) -> Unit,
     callback: (ExtractorLink) -> Unit
 ) {
-    runCatching {
-        val json = app.post(
-            "$DLDOKAN_BIZ/download/pixeldrain.php?token=$token",
-            referer = "$DLDOKAN_COM/file/$token",
-            data = mapOf("ajax_action" to "start_transfer"),
-            headers = mapOf("X-Requested-With" to "XMLHttpRequest")
-        ).parsedSafe<Map<String, Any?>>()
+    val json = startMirrorTransfer(token) ?: return
+    val urls = json["urls"] as? Map<*, *> ?: return
 
-        val urls = json?.get("urls") as? Map<*, *> ?: return
+    // GoFile: hand the url to the extractor - it keeps the store link only while
+    // it still serves, otherwise it falls back to the guest-account api flow
+    (urls["gofile"] as? String)?.takeIf { it.startsWith("http") }?.let {
+        runCatching { loadExtractor(unescapeHtml(it), "$DLDOKAN_BIZ/file/$token", subtitleCallback, callback) }
+    }
 
-        // GoFile: direct store link when ready, otherwise hand the page to the GoFile extractor
-        (urls["gofile"] as? String)?.takeIf { it.startsWith("http") }?.let { gofile ->
-            if (gofile.contains("gofile.io/download") || gofile.contains(".gofile.io/download/web/")) {
-                emitLink("DLDokan [GoFile]", unescapeHtml(gofile), fileNameHint, quality, callback = callback)
-            } else {
-                runCatching { loadExtractor(unescapeHtml(gofile), "$DLDOKAN_COM/file/$token", subtitleCallback, callback) }
-            }
-        }
+    // Buzzheavier: page url -> the extractor resolves the htmx download step
+    (urls["buzzheavier"] as? String)?.takeIf { it.startsWith("http") }?.let {
+        runCatching { BuzzHeavier().getUrl(unescapeHtml(it), "$DLDOKAN_BIZ/file/$token", subtitleCallback, callback) }
+    }
 
-        // Buzzheavier: protected by cloudflare - emit the page, the app WebView pool resolves it
-        (urls["buzzheavier"] as? String)?.takeIf { it.startsWith("http") }?.let {
-            emitLink("DLDokan [Buzzheavier]", unescapeHtml(it), fileNameHint, quality, callback = callback)
-        }
+    // VikingFile: turnstile-protected page -> WebView based extractor
+    (urls["vikingfile"] as? String)?.takeIf { it.startsWith("http") }?.let {
+        runCatching { VikingFile().getUrl(unescapeHtml(it), "$DLDOKAN_BIZ/file/$token", subtitleCallback, callback) }
+    }
 
-        // VikingFile: Turnstile-protected page, resolved by the app WebView
-        (urls["vikingfile"] as? String)?.takeIf { it.startsWith("http") }?.let {
-            emitLink("DLDokan [VikingFile]", unescapeHtml(it), fileNameHint, quality, callback = callback)
-        }
-
-        // Pixeldrain: /u/<id> page -> api file endpoint; may be null when the mirror is absent
-        (urls["pixeldrain"] as? String)?.takeIf { it.startsWith("http") }?.let { pd ->
-            val clean = unescapeHtml(pd)
-            val id = clean.trimEnd('/').substringAfterLast('/')
-            if (clean.contains("pixeldrain")) {
-                emitLink("DLDokan [Pixeldrain]", "https://pixeldrain.com/api/file/$id?download", fileNameHint, quality, callback = callback)
-            } else {
-                emitLink("DLDokan [Pixeldrain]", clean, fileNameHint, quality, callback = callback)
-            }
+    // Pixeldrain: /u/<id> page -> api file endpoint
+    (urls["pixeldrain"] as? String)?.takeIf { it.startsWith("http") }?.let { pd ->
+        val clean = unescapeHtml(pd)
+        val id = clean.trimEnd('/').substringAfterLast('/')
+        if (clean.contains("pixeldrain")) {
+            emitLink("DLDokan [Pixeldrain]", "https://pixeldrain.com/api/file/$id?download", fileNameHint, quality, callback = callback)
+        } else {
+            emitLink("DLDokan [Pixeldrain]", clean, fileNameHint, quality, callback = callback)
         }
     }
 }
 
-/** Filepress: POST {token} -> {link} where link 301-hops onto the current Filepress deployment. */
+/** Filepress: POST {token} -> {link} where link hops onto the current deployment. */
 suspend fun emitFilepress(
     token: String,
     fileNameHint: String?,
@@ -308,17 +385,21 @@ suspend fun emitFilepress(
     runCatching {
         val json = app.post(
             "$DLDOKAN_BIZ/includes/filepress.php",
-            referer = "$DLDOKAN_COM/file/$token",
+            referer = "$DLDOKAN_BIZ/file/$token",
             headers = mapOf(
                 "Accept" to "application/json",
-                "Origin" to DLDOKAN_COM
+                "Origin" to DLDOKAN_BIZ,
+                "User-Agent" to DLDOKAN_UA,
+                "X-Requested-With" to "XMLHttpRequest"
             ),
-            json = mapOf("token" to token)
+            json = mapOf("token" to token),
+            timeout = 60
         ).parsedSafe<Map<String, Any?>>()
 
         val link = (json?.get("link") as? String)?.takeIf { it.startsWith("http") } ?: return
-        val final = resolveFinalUrl(unescapeHtml(link), "$DLDOKAN_COM/file/$token") ?: unescapeHtml(link)
-        FilepressHandle().getUrl(final, null, subtitleCallback, callback)
+        val final = runCatching { resolveFinalUrl(unescapeHtml(link), "$DLDOKAN_BIZ/file/$token") }
+            .getOrNull() ?: unescapeHtml(link)
+        FileBee().getUrl(final, "$DLDOKAN_BIZ/file/$token", subtitleCallback, callback)
     }
 }
 
@@ -327,31 +408,59 @@ suspend fun emitXcloud(token: String, fileNameHint: String?, quality: Int?, call
     runCatching {
         val res = app.post(
             "$DLDOKAN_BIZ/file/$token",
-            referer = "$DLDOKAN_COM/file/$token",
+            referer = "$DLDOKAN_BIZ/file/$token",
             data = mapOf("xcloud_api" to "1"),
-            allowRedirects = false
+            headers = mapOf("User-Agent" to DLDOKAN_UA),
+            allowRedirects = false,
+            timeout = 60
         )
         val location = res.headers["location"] ?: res.headers["Location"]
         if (!location.isNullOrBlank() && location.startsWith("http")) {
-            emitLink("DLDokan [XCloud]", unescapeHtml(location), fileNameHint, quality, callback = callback)
+            // the landing page crawls itself: streaming iframes + download actions
+            XCloud().getUrl(unescapeHtml(location), "$DLDOKAN_BIZ/file/$token", { }, callback)
         }
     }
 }
 
-/** Online Play: the player1.php page embeds DEFAULT_URL = "<m3u8>". */
+/**
+ * Online Play: the player1.php page embeds
+ *   const DEFAULT_URL="<hls m3u8>"       (empty while the hls is still building)
+ *   const FAST={file:"<r2 file>", ...}   (instant fallback file)
+ */
 suspend fun emitOnlinePlay(token: String, fileNameHint: String?, callback: (ExtractorLink) -> Unit) {
     runCatching {
-        val html = app.get(
-            "$DLDOKAN_COM/download/player1.php?token=$token",
-            referer = "$DLDOKAN_COM/file/$token"
-        ).text
+        val html = fetchSectionPage(
+            "$DLDOKAN_BIZ/download/player1.php?token=$token",
+            "$DLDOKAN_BIZ/file/$token"
+        ) ?: return
+
         val unescaped = unescapeHtml(html)
-        Regex("""DEFAULT_URL\s*=\s*"([^"]+)""").find(unescaped)?.groupValues?.get(1)?.let {
-            callback.invoke(
-                newExtractorLink("DLDokan [Online Play]", "DLDokan [Online Play]", it, ExtractorLinkType.M3U8) {
-                    this.quality = getIndexQuality(fileNameHint ?: it)
-                }
-            )
+
+        Regex("""DEFAULT_URL\s*=\s*"([^"]+)"""").find(unescaped)
+            ?.groupValues?.get(1)
+            ?.takeIf { it.startsWith("http") }
+            ?.let { url ->
+                callback.invoke(
+                    newExtractorLink("DLDokan [Online Play]", "DLDokan [Online Play]", url, ExtractorLinkType.M3U8) {
+                        this.quality = getIndexQuality(fileNameHint ?: url)
+                        this.headers = mapOf("User-Agent" to DLDOKAN_UA)
+                    }
+                )
+            }
+
+        // FAST = {file:"...", type:"mkv"} instant fallback while the hls transcodes
+        Regex("""FAST\s*=\s*\{[^}]*file\s*:\s*"([^"]+)"""").find(unescaped)
+            ?.groupValues?.get(1)
+            ?.takeIf { it.startsWith("http") }
+            ?.let { url ->
+                emitLink("DLDokan [Online Play Fast]", url, fileNameHint, quality = null, callback = callback)
+            }
+
+        // last resort: any r2.dev hls playlist on the page
+        if (!unescaped.contains("DEFAULT_URL=\"http") && !unescaped.contains("FAST={file:\"http")) {
+            Regex("""https://[a-z0-9-]+\.r2\.dev/[^"'<>\s]+""").find(unescaped)?.value?.let {
+                emitLink("DLDokan [Online Play]", unescapeHtml(it), fileNameHint, quality = null, callback = callback)
+            }
         }
     }
 }

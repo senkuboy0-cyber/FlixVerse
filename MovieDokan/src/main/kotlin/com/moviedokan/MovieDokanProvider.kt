@@ -10,14 +10,12 @@ import org.jsoup.nodes.Document
 // MovieDokan (moviedokan.vip) - WordPress + Dooplay theme with
 // the custom DLDokan player/file host.
 //
-// Data sources:
-//   Latest Release : /wp-json/wp/v2/movies?page=N      (REST API, poster = fifu_image_url)
-//   Genre pages    : /genre/<slug>/page/N/             (archive HTML - the site mixes
-//                                                       movies and tvshows in one list,
-//                                                       the REST API cannot reproduce that)
+// Data sources (all archive pages are HTML, the REST content field
+// does not carry the synopsis / download cards / player markup):
+//   Latest Release : /movies/page/N/            (archive HTML)
+//   Genre pages    : /genre/<slug>/page/N/      (archive HTML)
 //   Search         : /wp-json/wp/v2/movies|tvshows?search=  (REST API, merged)
-//   Details        : details HTML page (the REST content field does not carry the
-//                    synopsis / download cards / player markup)
+//   Details        : details HTML page
 //
 // Series handling:
 //   The tvshow page embeds the DLDokan player with one button per episode
@@ -146,8 +144,8 @@ class MovieDokanProvider : MainAPI() {
         }
     }
 
-    /** genre archive: items + whether the next page exists */
-    private suspend fun loadGenrePage(path: String, page: Int, name: String): HomePageResponse {
+    /** archive page (latest release + genre): items + whether the next page exists */
+    private suspend fun loadArchivePage(path: String, page: Int, name: String): HomePageResponse {
         val base = "$mainUrl/$path"
         val url = if (page <= 1) "$base/" else "$base/page/$page/"
         val doc = app.get(url, headers = ua, timeout = 60).document
@@ -159,24 +157,12 @@ class MovieDokanProvider : MainAPI() {
         return newHomePageResponse(HomePageList(name, items, isHorizontalImages = false), hasNext)
     }
 
-    /** Latest Release archive through the REST API (poster included per item) */
-    private suspend fun loadLatestMovies(page: Int, name: String): HomePageResponse {
-        val api = "$mainUrl/wp-json/wp/v2/movies?page=$page&per_page=20&_fields=id,link,title,fifu_image_url"
-        val items = fetchWpItems(api).mapNotNull { wpItemToSearch(it) }
-        val total = wpTotalPages("$mainUrl/wp-json/wp/v2/movies?per_page=20&_fields=id")
-        return newHomePageResponse(HomePageList(name, items, isHorizontalImages = false), page < total)
-    }
-
     // ─────────────────────────────────────────
     // MainAPI overrides
     // ─────────────────────────────────────────
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        return if (request.data == "movies") {
-            loadLatestMovies(page, request.name)
-        } else {
-            loadGenrePage(request.data, page, request.name)
-        }
+        return loadArchivePage(request.data, page, request.name)
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
@@ -368,7 +354,7 @@ class MovieDokanProvider : MainAPI() {
 
                 for (sub in subs) {
                     val src = sub.src?.takeIf { it.startsWith("http") } ?: continue
-                    subtitleCallback.invoke(SubtitleFile(sub.lang ?: sub.label ?: "Subtitle", src))
+                    subtitleCallback.invoke(newSubtitleFile(sub.lang ?: sub.label ?: "Subtitle", src))
                 }
 
                 for (src in sources) {

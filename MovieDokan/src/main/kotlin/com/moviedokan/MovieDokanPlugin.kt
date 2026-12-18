@@ -7,13 +7,22 @@ import com.lagradost.cloudstream3.plugins.Plugin
 @CloudstreamPlugin
 class MovieDokanPlugin : Plugin() {
     override fun load(context: Context) {
-        // Register the provider
+        // Provider
         registerMainAPI(MovieDokanProvider())
 
-        // Filepress - three mainUrl variants: subdomain wildcard, apex wildcard and a
-        // robust brand handle that also matches any TLD rotation (filepress.lat/.link/filebee...)
-        registerExtractorAPI(Filepress())        // https://*.filepress.*
-        registerExtractorAPI(FilepressApex())    // https://filepress.*
-        registerExtractorAPI(FilepressHandle())  // filepress.*
+        // Download host extractors - each also registers a wildcard variant so
+        // domain rotations still route through loadExtractor
+        registerExtractorAPI(Filepress())         // https://*.filepress.*
+        registerExtractorAPI(FilepressApex())     // https://filepress.*
+        registerExtractorAPI(FilepressHandle())   // filepress.*
+        registerExtractorAPI(FileBee())           // filebee.*
+        registerExtractorAPI(BuzzHeavier())       // buzzheavier.com
+        registerExtractorAPI(BuzzHeavierMirror()) // buzzheavier.*
+        registerExtractorAPI(VikingFile())        // vikingfile.com
+        registerExtractorAPI(VikingFileMirror())  // vikingfile.*
+        registerExtractorAPI(VikingFileAlt())     // vik1ngf1le.*
+        registerExtractorAPI(GoFile())            // gofile.io
+        registerExtractorAPI(XCloud())            // xcloud.*
+        registerExtractorAPI(XCloudMirror())      // xcloud
     }
 }
