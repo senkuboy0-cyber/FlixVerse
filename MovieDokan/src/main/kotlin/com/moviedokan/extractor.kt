@@ -3,6 +3,7 @@ package com.moviedokan
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.USER_AGENT
 import com.lagradost.cloudstream3.app
+import com.lagradost.cloudstream3.newSubtitleFile
 import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.ExtractorApi
@@ -30,9 +31,13 @@ import java.security.MessageDigest
 // GoFile     : store urls die when the transfer cache expires. The guest API
 //              is used instead: POST /accounts -> token, then
 //              /contents/<id>?wt= where wt = sha256(ua::lang::id::4h-bucket::salt).
-// XCloud     : landing page with a streaming iframe block and a download
-//              section. Every iframe and download action is crawled for
-//              playable urls (hls / direct files).
+// XCloud     : landing page has NO direct media urls. It only carries the
+//              "Generate Direct Download Link" button (second host), a
+//              hidden /cgi/ cloudflare helper iframe, a /stream_ page and
+//              subtitle links. The generate button opens the server list
+//              whose iframe holds the stream and whose Download buttons
+//              302 onto the presigned direct files - so the two-step flow
+//              is followed and the redirect chain is captured with HEAD.
 // ─────────────────────────────────────────────────────────────
 
 /** scheme + host of a url, falls back to the input on parse errors */
@@ -177,6 +182,10 @@ open class FilepressBase : ExtractorApi() {
                         timeout = 60
                     ).parsedSafe<Map<String, Any?>>()
 
+                    // a hard refusal ("err":"FAST_UNAVAILABLE" / "DOWNLOAD_FAILED")
+                    // will never change, do not spin on it
+                    if (init?.get("err") != null) break
+
                     val data = init?.takeIf { it["status"] == true }?.get("data")
                     if (data is String) {
                         if (data.startsWith("http")) {
@@ -189,10 +198,15 @@ open class FilepressBase : ExtractorApi() {
                         }
                         break // unexpected answer -> do not spin on it
                     }
+                    // data can also be a pending object ({"status":"pending","progress":0});
+                    // keep polling, the server-side copy usually finishes within a few tries
                     delay(4000)
                 }
 
-                val job = jobId ?: return
+                // MUST only abandon the fast-download block. A bare `return` here used to
+                // exit getUrl entirely and skip the dotFlix / telegram methods below -
+                // the only ones that work for many files.
+                val job = jobId ?: return@runCatching
 
                 for (attempt in 0 until 8) {
                     val result = app.post(
@@ -724,11 +738,17 @@ open class GoFileBase : ExtractorApi() {
 class GoFile : GoFileBase()
 
 // ─────────────────────────────────────────────────────────────
-// XCloud  (xcloud1.space/<id>, new*.xcloud.asia/<id>, ...)
+// XCloud  (xcloud1.space/<id>, new*.xcloud.asia/<id>, xcloud1.sbs/<id> ...)
 //
-// The landing page holds a streaming block (one iframe per server) and a
-// "generate direct download" block with several actions. Every iframe and
-// every download action is crawled for playable urls.
+// 2026-12 landing layout (verified against a live capture):
+//   "Generate Direct Download Link"  -> https://<other-host>/<id>?token=...  (server list)
+//   <a href="/stream_<id>">          -> watch page
+//   <a href="/subtitle_<id>?token=.."> -> subtitle file
+//   div#aiPlayerBlock                -> /redirect/<token> mirror buttons (hidden)
+//   <iframe src="/cgi/<id>" 0x0>     -> cloudflare clearance helper, NOT a player
+// The server list page holds the streaming iframe + Download buttons whose
+// hrefs 302 onto the presigned direct files. The old crawl is kept as a
+// fallback for deployments without the generate button.
 // ─────────────────────────────────────────────────────────────
 
 open class XCloudBase : ExtractorApi() {
@@ -750,10 +770,24 @@ open class XCloudBase : ExtractorApi() {
         private val HLS_VAR = Regex("""(?:__HLS_SOURCES|streamSrc|DEFAULT_URL|sourceUrl|videoUrl|fileUrl)\s*[:=]\s*["']([^"']+)["']""")
         private val HLS_ARRAY = Regex("""__HLS_SOURCES\s*=\s*(\[[^\]]*\])""")
 
+        // ads, site chrome and the cloudflare helper iframe: never crawl these
         private val SKIP_FILTER = Regex(
-            """(facebook|twitter|telegram|t\.me|discord|youtube|google\.com/search|mailto:|tel:|#|\.css|\.js|\.png|\.jpg|\.svg|\.ico|\.woff)""",
+            """(facebook|twitter|telegram|t\.me|discord|youtube|google\.com/search|mailto:|tel:|\.css|\.js|\.png|\.jpg|\.svg|\.ico|\.woff|valueformoney|redir\d?\.php|/dmca|/register|/login|/admin|/cdn-cgi|/cgi/|tutorial)""",
             RegexOption.IGNORE_CASE
         )
+    }
+
+    /** GET with the cloudflare solver first; returns (body, final url) for the jsoup base */
+    private suspend fun fetchPage(url: String, referer: String?): Pair<String, String>? {
+        return runCatching {
+            val res = app.get(url, referer = referer, interceptor = CloudflareKiller(), timeout = 60)
+            Pair(res.text, res.url.takeIf { it.startsWith("http") } ?: url)
+        }.getOrElse {
+            runCatching {
+                val res = app.get(url, referer = referer, timeout = 60)
+                Pair(res.text, res.url.takeIf { it.startsWith("http") } ?: url)
+            }.getOrNull()
+        }
     }
 
     override suspend fun getUrl(
@@ -763,61 +797,137 @@ open class XCloudBase : ExtractorApi() {
         callback: (ExtractorLink) -> Unit
     ) {
         try {
-            val cf = CloudflareKiller()
-            val html = runCatching {
-                app.get(url, referer = referer, interceptor = cf, timeout = 60).text
-            }.getOrElse {
-                app.get(url, referer = referer, timeout = 60).text
+            val (html, finalUrl) = fetchPage(url, referer) ?: return
+            val doc = org.jsoup.Jsoup.parse(html, finalUrl)
+
+            // subtitle button of the landing page
+            doc.select("a[href*=subtitle]").firstOrNull()?.attr("abs:href")
+                ?.takeIf { it.startsWith("http") }
+                ?.let { runCatching { subtitleCallback.invoke(newSubtitleFile("Subtitle", it)) } }
+
+            // raw scan of the landing itself
+            emitFoundUrls(html, "XCloud", finalUrl, callback, onlyStorage = false)
+
+            // every download-ish action of one page (buttons + mirror links)
+            suspend fun crawlActions(page: org.jsoup.nodes.Document, pageUrl: String, budget: Int) {
+                page.select("a[href]").mapNotNull { a ->
+                    val rawHref = a.attr("href")
+                    if (rawHref.isBlank() || rawHref.startsWith("#")) return@mapNotNull null
+                    val href = a.attr("abs:href").takeIf { it.startsWith("http") } ?: return@mapNotNull null
+                    val text = a.text().trim()
+                    val actionable = text.contains("Download", true) ||
+                        href.contains("/redirect/", true) ||
+                        href.contains("/apis/", true) ||
+                        href.contains("download", true) ||
+                        href.contains("/stream_", true) ||
+                        href.contains("/preview_", true)
+                    if (!actionable || SKIP_FILTER.containsMatchIn(href)) return@mapNotNull null
+                    href to text
+                }.distinctBy { it.first }
+                    .take(budget)
+                    .forEach { (href, text) ->
+                        runCatching {
+                            when {
+                                // redirect-style buttons: capture the chain target with
+                                // HEAD (never downloads the file itself)
+                                href.contains("/redirect/", true) || href.contains("/apis/", true) ->
+                                    resolveDirect(href, pageUrl, text, callback)
+
+                                // watch / preview pages hold the player markup
+                                href.contains("/stream_", true) || href.contains("/preview_", true) -> {
+                                    val body = app.get(href, referer = pageUrl, timeout = 60).text
+                                    emitFoundUrls(body, "XCloud Stream", pageUrl, callback, onlyStorage = false)
+                                }
+
+                                // generic actions: XHR like the page does
+                                else -> {
+                                    val res = app.get(
+                                        href,
+                                        headers = mapOf(
+                                            "X-Requested-With" to "XMLHttpRequest",
+                                            "Accept" to "application/json, text/plain, */*"
+                                        ),
+                                        referer = pageUrl,
+                                        timeout = 60
+                                    )
+                                    emitFoundUrls(res.text, "XCloud ${text.ifBlank { "Link" }}".trim(), pageUrl, callback, onlyStorage = false)
+                                }
+                            }
+                        }
+                    }
             }
 
-            emitFoundUrls(html, "XCloud", url, callback, onlyStorage = false)
+            // 1) landing actions (mirror buttons hidden in aiPlayerBlock, stream page)
+            crawlActions(doc, finalUrl, 6)
 
-            val doc = org.jsoup.Jsoup.parse(html, url)
+            // 2) two-step flow: "Generate Direct Download Link" opens the server list
+            val generateUrl = doc.select("a[href]").firstOrNull {
+                it.text().contains("Generate Direct Download", ignoreCase = true) &&
+                    it.attr("abs:href").startsWith("http")
+            }?.attr("abs:href")
 
-            // 1) streaming block: every iframe is a player page with server urls
-            val iframes = doc.select("iframe[src]").map { it.attr("abs:src") }
-                .filter { it.startsWith("http") && !SKIP_FILTER.containsMatchIn(it) }
-                .distinct()
-                .take(6)
-
-            iframes.forEachIndexed { index, iframeUrl ->
+            if (generateUrl != null) {
                 runCatching {
-                    val ihtml = runCatching {
-                        app.get(iframeUrl, referer = url, timeout = 60).text
-                    }.getOrNull() ?: return@runCatching
-                    val label = if (iframes.size > 1) "XCloud Stream ${index + 1}" else "XCloud Stream"
-                    emitFoundUrls(ihtml, label, url, callback, onlyStorage = false)
-                }
-            }
+                    val (listHtml, listUrl) = fetchPage(generateUrl, finalUrl) ?: return@runCatching
+                    val listDoc = org.jsoup.Jsoup.parse(listHtml, listUrl)
 
-            // 2) download block: every action url is resolved for direct links
-            val actions = doc.select("a[href]").mapNotNull { a ->
-                val href = a.attr("abs:href").takeIf { it.startsWith("http") } ?: return@mapNotNull null
-                val text = a.text().trim()
-                href to text
-            }.filter { (href, _) ->
-                !SKIP_FILTER.containsMatchIn(href) && !href.startsWith(url)
-            }.distinctBy { it.first }
-                .take(8)
+                    emitFoundUrls(listHtml, "XCloud", listUrl, callback, onlyStorage = false)
 
-            actions.forEachIndexed { index, (href, text) ->
-                runCatching {
-                    val res = app.get(
-                        href,
-                        headers = mapOf(
-                            "X-Requested-With" to "XMLHttpRequest",
-                            "Accept" to "application/json, text/plain, */*"
-                        ),
-                        referer = url,
-                        timeout = 60
-                    )
-                    val body = res.text
-                    val label = "XCloud ${text.ifBlank { "Link ${index + 1}" }}"
-                    emitFoundUrls(body, label, url, callback, onlyStorage = false)
+                    // streaming iframe of the server list
+                    listDoc.select("iframe[src]").map { it.attr("abs:src") }
+                        .filter { it.startsWith("http") && !SKIP_FILTER.containsMatchIn(it) }
+                        .distinct()
+                        .take(2)
+                        .forEach { iframe ->
+                            runCatching {
+                                val ihtml = app.get(iframe, referer = listUrl, timeout = 60).text
+                                emitFoundUrls(ihtml, "XCloud Stream", listUrl, callback, onlyStorage = false)
+                            }
+                        }
+
+                    crawlActions(listDoc, listUrl, 6)
                 }
             }
         } catch (_: Exception) {
             // nothing emitted
+        }
+    }
+
+    /**
+     * Follow a button's redirect chain with HEAD (presigned GET signatures
+     * reject HEAD, but the final hop is only inspected for its Location, so
+     * the url is captured without actually downloading anything) and emit it.
+     * When the target is a page instead, fall back to scanning it.
+     */
+    private suspend fun resolveDirect(
+        href: String,
+        referer: String,
+        text: String,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        val target = runCatching { resolveFinalUrl(href, referer) }.getOrNull() ?: href
+
+        val bracket = text.substringAfter('[').substringBefore(']').trim()
+        val label = when {
+            bracket.isNotBlank() -> "XCloud [$bracket]"
+            text.isNotBlank() && text.length <= 24 -> "XCloud ${text.trim()}"
+            else -> "XCloud Direct"
+        }
+
+        if (MEDIA_FILTER.containsMatchIn(target) || STORAGE_FILTER.containsMatchIn(target)) {
+            callback.invoke(
+                newExtractorLink(label, label, target, ExtractorLinkType.VIDEO) {
+                    this.quality = getIndexQuality(target)
+                    this.headers = mapOf("Referer" to referer)
+                }
+            )
+            return
+        }
+
+        // the action landed on a page (older deployments) - scan it
+        runCatching {
+            val body = app.get(href, referer = referer, timeout = 60).text
+            emitFoundUrls(body, label, referer, callback, onlyStorage = false)
         }
     }
 
