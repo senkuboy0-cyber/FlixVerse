@@ -22,7 +22,10 @@ class MovieDokanPlugin : Plugin() {
         registerExtractorAPI(VikingFileMirror())  // vikingfile.*
         registerExtractorAPI(VikingFileAlt())     // vik1ngf1le.*
         registerExtractorAPI(GoFile())            // gofile.io
-        registerExtractorAPI(XCloud())            // xcloud.*
-        registerExtractorAPI(XCloudMirror())      // xcloud
+        // single XCloud registration: mainUrl "xcloud" routes every
+        // xcloud* domain (xcloud1.space, xcloud1.sbs, xcloud.asia and the
+        // new1-4/stream/cdn/www subdomains, plus future rotations) through
+        // one extractor — no per-domain classes needed
+        registerExtractorAPI(XCloud())            // xcloud*
     }
 }
