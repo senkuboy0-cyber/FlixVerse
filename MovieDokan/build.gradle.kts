@@ -1,5 +1,5 @@
 // use an integer for version numbers
-version = 1
+version = 2
 
 cloudstream {
     language = "bn"
@@ -19,5 +19,5 @@ cloudstream {
         "TvSeries"
     )
 
-    iconUrl = "https://moviedokan.vip/wp-content/uploads/2025/12/MovieDokan-Logo.png"
+    iconUrl = "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/MovieDokan/icon.png"
 }
