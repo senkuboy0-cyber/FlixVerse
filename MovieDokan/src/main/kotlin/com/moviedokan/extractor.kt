@@ -19,6 +19,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import java.net.URI
 import java.security.MessageDigest
+import org.jsoup.nodes.Document
 
 // ─────────────────────────────────────────────────────────────
 // File hosts handed out by the download sections.
@@ -714,6 +715,118 @@ open class GoFileBase : ExtractorApi() {
         )
     }
 
+}
+
+// ─────────────────────────────────────────────────────────────
+// GDFlix  (new12.gdflix.io, gdflix.vip, gdflix.net, ...; the old fastdokan
+// tickets hand out gdlink.dev urls that 302 onto the rotating deployment)
+// Buttons: DIRECT SERVER [MGT], FAST CLOUD / ZIPDISK (+ .zip trim),
+// CLOUD DOWNLOAD (R2), PixelDrain, GoFile, FSL
+// ─────────────────────────────────────────────────────────────
+
+open class GdflixBase : ExtractorApi() {
+    override var name = "Gdflix"
+    override var mainUrl = "gdflix"
+    override val requiresReferer = false
+
+    override suspend fun getUrl(
+        url: String,
+        referer: String?,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        runCatching {
+            extractGdflixLinks(url, app.get(url).document, subtitleCallback, callback)
+        }
+    }
+}
+
+private suspend fun extractGdflixLinks(
+    url: String,
+    doc: Document,
+    subtitleCallback: (SubtitleFile) -> Unit,
+    callback: (ExtractorLink) -> Unit
+) {
+    val base = getBaseUrl(url)
+    val fileName = doc.select("ul > li.list-group-item:contains(Name)").text()
+        .substringAfter("Name : ").trim()
+    val quality = getIndexQuality(fileName)
+
+    // skip exact duplicates (the same anchor can match two selectors below)
+    val emitted = mutableSetOf<String>()
+
+    suspend fun emit(link: String, server: String) {
+        if (!emitted.add("$server|$link")) return
+        callback.invoke(
+            newExtractorLink("Gdflix", "Gdflix [$server]", link, ExtractorLinkType.VIDEO) {
+                this.quality = quality
+                this.headers = mapOf("Referer" to base)
+            }
+        )
+    }
+
+    for (anchor in doc.select("a[href]")) {
+        val text = anchor.text().trim()
+        val link = anchor.attr("href").trim()
+        if (link.isBlank() || text.isBlank()) continue
+        val abs = if (link.startsWith("http")) link else "$base$link"
+
+        when {
+            // direct file link (the file name with extension is part of the path)
+            text.contains("DIRECT SERVER", ignoreCase = true) -> emit(abs, "mgt")
+
+            // signed R2 redirect - resolve it to the real storage url
+            text.contains("CLOUD DOWNLOAD", ignoreCase = true) -> {
+                emit(resolveFinalUrl(abs) ?: abs, "r2")
+            }
+
+            // FAST CLOUD / ZIPDISK landing page -> the real link ends in ".zip"
+            // (optionally followed by "?bytes=<size>"); stripping ".zip" yields the stream
+            text.contains("FAST CLOUD", ignoreCase = true) ||
+                text.contains("ZIPDISK", ignoreCase = true) ||
+                abs.contains("/cflare/", ignoreCase = true) -> {
+                runCatching {
+                    val page = app.get(abs).document
+                    for (a in page.select("a.btn-success, div.card-body a")) {
+                        val dlink = a.attr("href").trim()
+                            .replace(Regex("""\.zip(?=\?|$)""", RegexOption.IGNORE_CASE), "")
+                        if (dlink.startsWith("http")) emit(dlink.replace(" ", "%20"), "fast cloud")
+                    }
+                }
+            }
+
+            text.contains("FSL", ignoreCase = true) -> emit(abs, "fsl")
+
+            // pixeldrain.com / pixeldrain.dev /u/<id> -> the download API lives on the same host
+            link.contains("pixeldra", ignoreCase = true) -> {
+                val pid = link.trimEnd('/').substringAfterLast('/')
+                val host = getBaseUrl(link)
+                if (pid.isNotBlank() && host.startsWith("http")) {
+                    emit("$host/api/file/$pid?download", "pixeldrain")
+                }
+            }
+
+            // GoFile mirrors -> registered extractors
+            text.contains("GoFile", ignoreCase = true) || link.contains("gofile", ignoreCase = true) -> {
+                runCatching { loadExtractor(abs, url, subtitleCallback, callback) }
+            }
+        }
+    }
+
+    // legacy CF backup routes (only exist when the server keeps the file there)
+    runCatching {
+        val wfileUrl = url.replace("/file/", "/wfile/")
+        listOf("1", "2").forEach { t ->
+            val results = runCatching {
+                app.get("$wfileUrl?type=$t").document
+                    .select("a.btn-success").map { it.attr("href").trim() }
+            }.getOrDefault(emptyList())
+            for (source in results) {
+                val resolved = resolveFinalUrl(source) ?: continue
+                emit(resolved, "cf backup")
+            }
+        }
+    }
 }
 
 // ─────────────────────────────────────────────────────────────

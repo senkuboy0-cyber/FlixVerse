@@ -131,10 +131,54 @@ suspend fun resolveLinksChain(linksUrl: String): String? {
         val doc = app.get(linksUrl, referer = "https://moviedokan.vip/").document
         val shield = doc.selectFirst("a#link")?.attr("abs:href")
             ?: doc.selectFirst("a[href*=linkshield]")?.attr("abs:href")
-            ?: return@runCatching null
-        val shieldDoc = app.get(shield, referer = linksUrl).document
-        shieldDoc.selectFirst("a[href*=dldokan]")?.attr("abs:href")
+        dldokanChainFrom(shield, linksUrl)
     }.getOrNull()
+}
+
+/** The shield page behind the ticket either forwards to a dldokan file url or not. */
+suspend fun dldokanChainFrom(shieldUrl: String?, linksUrl: String): String? {
+    if (shieldUrl.isNullOrBlank() || !shieldUrl.startsWith("http")) return null
+    return runCatching {
+        app.get(shieldUrl, referer = linksUrl).document
+            .selectFirst("a[href*=dldokan]")?.attr("abs:href")
+    }.getOrNull()
+}
+
+/**
+ * Old movies: the /links/<slug> ticket page points at fastdokan.top/gets/<id>,
+ * the portal forwards to a /views/<token> page listing the direct host
+ * buttons (xcloud.click, gdlink.dev -> gdflix, fastdour, ...).
+ * Returns the external button urls, or null when the ticket is not a
+ * fastdokan one (that keeps the normal dldokan chain intact).
+ */
+suspend fun fastdokanViews(ticketUrl: String, linksUrl: String): List<String>? {
+    return runCatching {
+        val portal = app.get(ticketUrl, referer = linksUrl).document
+        val view = portal.selectFirst("a[href*=views]")?.attr("abs:href")
+            ?: return@runCatching emptyList()
+        app.get(view, referer = ticketUrl).document
+            .select("button.core-button a[href]").mapNotNull {
+                it.attr("abs:href").takeIf { h -> h.startsWith("http") }
+            }.distinct()
+    }.getOrNull()
+}
+
+/** One host button of the old fastdokan views page -> registered extractors.
+ *  gdlink.dev 302s onto the rotating gdflix deployment, so its redirect
+ *  resolves first; every other url (xcloud.click, fastdour, ...) goes
+ *  straight to loadExtractor. */
+suspend fun emitFastdokanHost(
+    url: String,
+    subtitleCallback: (SubtitleFile) -> Unit,
+    callback: (ExtractorLink) -> Unit
+) {
+    runCatching {
+        val referer = "https://fastdokan.top/"
+        val target = if (url.contains("gdlink", true)) {
+            resolveFinalUrl(url, referer) ?: url
+        } else url
+        loadExtractor(target, referer, subtitleCallback, callback)
+    }
 }
 
 /**

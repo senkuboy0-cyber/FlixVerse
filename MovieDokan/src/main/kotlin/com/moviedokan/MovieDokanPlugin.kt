@@ -19,6 +19,7 @@ class MovieDokanPlugin : Plugin() {
         registerExtractorAPI(BuzzHeavierBase())   // buzzheavier.*
         registerExtractorAPI(VikingFileBase())    // vikingfile.*
         registerExtractorAPI(GoFileBase())        // gofile.io
+        registerExtractorAPI(GdflixBase())        // gdflix.* (old fastdokan tickets hand out gdlink.dev 302s)
         registerExtractorAPI(XCloudBase())        // xcloud* — every XCloud domain
     }
 }
