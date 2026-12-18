@@ -90,14 +90,14 @@
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/MovieLinkBD.cs3",
         "status": 1,
-        "version": 2,
+        "version": 3,
         "name": "MovieLinkBD",
         "internalName": "MovieLinkBD",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "MovieLinkBD provider for movies, series, drama and anime - per-episode streams, direct downloads and subtitles",
-        "fileSize": 50975,
+        "fileSize": 58758,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
         "language": "bn",
         "tvTypes": [
@@ -107,7 +107,7 @@
         ],
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/MovieLinkBD/icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-e59b233900d9b645673130dbe38fec3619a195410a707599a516102777c79075"
+        "fileHash": "sha256-484e340878a71e089de713d4ff93326fc5c55210a245b417973c9383b167a795"
     },
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/OttBangla.cs3",
