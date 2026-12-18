@@ -16,17 +16,22 @@ import java.net.URLEncoder
  *   detail page -> <iframe id="mlbdHdFrame" src="/p/<token>">
  *   /p/<token>  -> inline JSON  window.__PD2 = { master, episodes[], subs[], hlsPool[], ... }
  *
- * Streams (three per item, all verified):
+ * Streams (all verified):
  *   1. HLS master on its primary worker host
  *   2. HLS mirror - the master token is host-independent, hlsPool hosts are interchangeable
  *   3. Direct MP4 on the download CDN
+ * The master playlist carries exactly one video variant plus embedded audio/subtitle
+ * groups; the player payload exposes no further stream urls.
  *
  * Downloads: quality buttons carry data-dl/data-ds/data-dr (LCG + XOR cipher in the
- * page script). Decoding yields a relative /file/<token> gateway url. Each gateway
- * page lists sections (FSL / GP promo / Telegram); only the FSL row leads to a second
- * /file/ hop page that contains the direct https://fsl-cdn.../d/<token> file url.
+ * page script). Decoding yields a relative /file/<token> gateway url. A gateway page
+ * lists server sections as rows (FSL, ONE CLICK DOWNLOAD, MP4 DOWNLOAD - ALL DEVICES,
+ * Instant Cloud, mirrors, GP promo, Telegram). GP promo rows redirect to an ad page and
+ * Telegram rows open a bot, so they can never yield a file; every other row is followed
+ * (2 gateway levels deep, One Click chains) and every direct url (fsl-cdn /d/, /p/,
+ * .mp4/.mkv) found on the way is emitted, labelled with the section name.
  *
- * Subtitles: __PD2 subs[] per episode (label + .vtt url) when the episode has them.
+ * Subtitles: __PD2 subs[] top-level and per episode (label + .vtt url), merged and deduped.
  */
 class MovieLinkBD : MainAPI() {
     override var mainUrl = "https://qk7qvg.movielinkbd.cx"
@@ -43,12 +48,18 @@ class MovieLinkBD : MainAPI() {
             "https://movielinkbd.shop"
         )
 
-        /** One consistent desktop Chrome UA everywhere (site sits behind Cloudflare). */
+        /** One consistent mobile Chrome UA everywhere: the site sits behind Cloudflare,
+         * is mobile-first, and serves the fullest download-section list to mobile clients. */
         private const val UA =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
         private const val DOWNLOAD_CDN = "fsl-cdn.movielinkbdcdn1.workers.dev"
         private const val SITE_SUFFIX = " | MovieLinkBD"
+
+        /** Gateway row types that can never yield a direct file: GP promo redirects and
+         * Telegram app deep links. Every other row (FSL / One Click / MP4 / Instant Cloud /
+         * mirrors / anything new the site adds) is followed and mined for direct urls. */
+        private val SKIP_ROW_HOSTS = listOf("gphotos", "telegram")
     }
 
     @Volatile
@@ -66,6 +77,7 @@ class MovieLinkBD : MainAPI() {
      * GET a path on the currently working domain and return the parsed document.
      * If the main domain dies the next request tries backup 1, then backup 2,
      * and remembers whichever answered so later calls go straight to it.
+     * When the site redirects to a new subdomain the new base is adopted.
      */
     private suspend fun requestDoc(path: String, timeoutSeconds: Int = 60): Document? {
         val bases = listOfNotNull(activeBase) + DOMAINS.filter { it != activeBase }
@@ -77,7 +89,7 @@ class MovieLinkBD : MainAPI() {
                     timeout = timeoutSeconds.toLong()
                 )
                 if (res.code in 200..299) {
-                    activeBase = base
+                    activeBase = adoptRedirectBase(base, res.url)
                     return res.document
                 }
             } catch (_: Exception) {
@@ -98,7 +110,7 @@ class MovieLinkBD : MainAPI() {
                     timeout = timeoutSeconds.toLong()
                 )
                 if (res.code in 200..299) {
-                    activeBase = base
+                    activeBase = adoptRedirectBase(base, res.url)
                     return res.text
                 }
             } catch (_: Exception) {
@@ -106,6 +118,24 @@ class MovieLinkBD : MainAPI() {
             }
         }
         return null
+    }
+
+    /**
+     * The site rotates its *.movielinkbd.cx subdomains (qk7qvg -> pwjn5j -> ...) by
+     * 302-redirecting. Adopt the final base so later requests skip the redirect.
+     */
+    private fun adoptRedirectBase(requestedBase: String, finalUrl: String?): String {
+        val url = finalUrl ?: return requestedBase
+        if (!url.startsWith("http")) return requestedBase
+        val schemeEnd = url.indexOf("://")
+        if (schemeEnd < 0) return requestedBase
+        val pathStart = url.indexOf('/', schemeEnd + 3)
+        val base = if (pathStart > 0) url.substring(0, pathStart) else url
+        return if (base.endsWith(".movielinkbd.cx") || base.endsWith(".movielinkbd.tv") || base.endsWith(".movielinkbd.shop")) {
+            base
+        } else {
+            requestedBase
+        }
     }
 
     /** "/movie/x" | "https://host/movie/x" -> "/movie/x" (relative path for requestDoc()). */
@@ -183,6 +213,28 @@ class MovieLinkBD : MainAPI() {
 
     private fun parseCards(doc: Document): List<SearchResponse> =
         doc.select("div.movie-card").mapNotNull { it.toSearchResponse() }
+
+    /**
+     * Cards of a section like "Also Download": the heading sits in its own wrapper
+     * (<div class="mlbd-page-head"><h2>...</h2></div>) and the cards live in one or
+     * more sibling containers after it. Walk up from the heading until an ancestor
+     * has following siblings that contain cards.
+     */
+    private fun cardsAfterHeading(doc: Document, headingText: String): List<Element> {
+        val heading = doc.selectFirst("""h2:containsOwn($headingText)""") ?: return emptyList()
+        var ancestor: Element? = heading.parent()
+        while (ancestor != null && ancestor.tagName() != "#root") {
+            val found = ArrayList<Element>()
+            var sibling: Element? = ancestor.nextElementSibling()
+            while (sibling != null) {
+                sibling.select("div.movie-card").forEach { found.add(it) }
+                sibling = sibling.nextElementSibling()
+            }
+            if (found.isNotEmpty()) return found
+            ancestor = ancestor.parent()
+        }
+        return emptyList()
+    }
 
     // ─────────────────────────────────────────────
     // Download button / episode card parsing
@@ -328,7 +380,8 @@ class MovieLinkBD : MainAPI() {
             ?: throw ErrorLoadingException("MovieLinkBD: no title on '$path'")
 
         val poster = doc.selectFirst("meta[property=og:image]")?.attr("content")?.takeIf { it.isNotBlank() }
-        val infoLines = doc.select("div.info-line").map { it.text() }
+        // The info lines are <p class="info-line"> elements, so match the class on any tag
+        val infoLines = doc.select(".info-line").map { it.text() }
 
         val score = infoLines.firstOrNull { it.contains("IMDb", true) }
             ?.let { Regex("""([0-9]+(?:\.[0-9]+)?)\s*/\s*10""").find(it)?.groupValues?.get(1) }
@@ -348,22 +401,23 @@ class MovieLinkBD : MainAPI() {
         val plot = doc.selectFirst("h3:contains(Storyline)")?.nextElementSibling()?.text()?.trim()
             ?.takeIf { it.isNotBlank() }
 
-        val recommendations = ArrayList<SearchResponse>()
-        doc.select("h2:containsOwn(Also Download) ~ * div.movie-card").forEach { el ->
-            el.toSearchResponse()?.let { recommendations.add(it) }
-        }
-        val recs = recommendations.distinctBy { it.url }
+        val recs = cardsAfterHeading(doc, "Also Download")
+            .mapNotNull { it.toSearchResponse() }
+            .distinctBy { it.url }
 
         // Player payload from the embedded iframe page
         val iframeSrc = doc.selectFirst("iframe#mlbdHdFrame")?.attr("src")?.takeIf { it.isNotBlank() }
         val pd2 = iframeSrc?.let { src -> requestText(pathOf(src))?.let { extractPd2(it) } }
         val pool = pd2?.get("hlsPool")?.map { it.asText("") }?.filter { it.isNotBlank() } ?: emptyList()
+        // Subtitles exist both at top level and per episode; keep both, deduped by url
+        val topSubs = namedUrls(pd2, "subs")
 
         if (path.startsWith("/movie/")) {
             // Movie pages have exactly one player entry (label "Movie") and plain buttons
             val ep = parsePlayerEpisodes(pd2).firstOrNull()
             val downloads = doc.select("a[data-dl]").mapNotNull { it.toDownloadButton() }
-            val data = buildData(ep?.master, ep?.mp4, pool, ep?.subs ?: emptyList(), ep?.audio ?: emptyList(), downloads)
+            val subs = ((ep?.subs ?: emptyList()) + topSubs).distinctBy { it.second }
+            val data = buildData(ep?.master, ep?.mp4, pool, subs, ep?.audio ?: emptyList(), downloads)
             return newMovieLoadResponse(title, url, TvType.Movie, data) {
                 this.posterUrl = poster
                 this.backgroundPosterUrl = poster
@@ -392,9 +446,10 @@ class MovieLinkBD : MainAPI() {
                 e.numEnd > e.number -> e.label.ifBlank { "Episode ${e.number}-${e.numEnd}" }
                 else -> e.label.ifBlank { "Episode ${e.number}" }
             }
+            val subs = (e.subs + topSubs).distinctBy { it.second }
             episodes.add(
                 newEpisode(
-                    buildData(e.master, e.mp4, pool, e.subs, e.audio, downloadsByNumber[e.number] ?: emptyList())
+                    buildData(e.master, e.mp4, pool, subs, e.audio, downloadsByNumber[e.number] ?: emptyList())
                 ) {
                     this.name = name
                     this.episode = e.number
@@ -444,34 +499,85 @@ class MovieLinkBD : MainAPI() {
         null
     }
 
-    private fun directFsl(doc: Document): String? =
-        doc.selectFirst("""a[href*="$DOWNLOAD_CDN"]""")?.attr("abs:href")?.takeIf { it.contains(DOWNLOAD_CDN) }
-            ?: Regex("""https://$DOWNLOAD_CDN[^"'<>\s\\]+""").find(doc.outerHtml())?.value
+    /** True for direct playable file urls: the fsl-cdn /d/ and /p/ endpoints, or plain .mp4/.mkv files. */
+    private fun isDirectFileUrl(url: String): Boolean {
+        if (!url.startsWith("http")) return false
+        if (hostOf(url).contains("fsl-cdn")) return true
+        val clean = url.substringBefore('?').substringBefore('#')
+        val ext = clean.substringAfterLast('.', "").lowercase()
+        return ext in setOf("mp4", "mkv", "webm")
+    }
+
+    /** Every direct file url reachable from a download section page (anchors first, raw source fallback). */
+    private fun directVideoUrls(doc: Document): List<String> {
+        val out = LinkedHashSet<String>()
+        doc.select("a[href]").forEach { a ->
+            val href = a.attr("abs:href")
+            if (isDirectFileUrl(href)) out.add(href)
+        }
+        Regex("""https://fsl-cdn[^"'<>\s\\]+""").findAll(doc.outerHtml()).forEach { out.add(it.value) }
+        return out.toList()
+    }
+
+    /** Human label for a gateway row: prefer data-btn ("FSL - FASTEST DOWNLOAD"), else data-host. */
+    private fun Element.rowLabel(): String =
+        attr("data-btn").trim().takeIf { it.isNotBlank() }
+            ?: attr("data-host").trim().takeIf { it.isNotBlank() }
+            ?: text().trim().lineSequence().firstOrNull()?.take(24) ?: "Download"
+
+    private fun Element.isSkippableRow(): Boolean {
+        val host = attr("data-host").lowercase()
+        if (host.isNotEmpty()) return SKIP_ROW_HOSTS.any { host.startsWith(it) }
+        val text = text().uppercase()
+        return text.contains("TELEGRAM") || text.contains("GOOGLE সার্ভার") || text.contains("GP ")
+    }
 
     /**
-     * /file/<token> gateway -> pick the FSL row -> second /file/ hop ->
-     * direct https://fsl-cdn.../d/<token> file url.
-     * GP rows are promo redirects (no file), Telegram rows are app-only deep links.
+     * Walk every download section of a /file/<token> gateway and emit a link for each
+     * direct file url found. The site rotates which sections it serves (FSL, ONE CLICK
+     * DOWNLOAD, MP4 DOWNLOAD - ALL DEVICES, Instant Cloud, mirrors...) and One Click
+     * pages can chain one more gateway level deep, so rows are followed generically:
+     * every row that is not a GP promo or a Telegram deep link is visited (2 levels),
+     * and all direct urls on each page are collected and deduped.
      */
-    private suspend fun resolveDownload(token: String): String? = try {
-        val gateway = requestDoc(token) ?: return null
-        directFsl(gateway)?.let { return it }
-        val rows = gateway.select("a.dlh-arow").sortedBy { el ->
-            when {
-                el.text().contains("FSL", true) -> 0
-                el.text().contains("Telegram", true) -> 2
-                else -> 1
+    private suspend fun resolveDownloadSections(
+        token: String,
+        qualityLabel: String,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        val seen = HashSet<String>()
+        suspend fun emit(url: String, section: String) {
+            if (!seen.add(url)) return
+            val suffix = if (section.isBlank()) "" else " · $section"
+            callback(
+                newExtractorLink(name, "Download $qualityLabel$suffix", url, ExtractorLinkType.VIDEO) {
+                    this.quality = getQualityFromName(qualityLabel)
+                    this.referer = activeBase ?: mainUrl
+                }
+            )
+        }
+        try {
+            val gateway = requestDoc(token) ?: return
+            directVideoUrls(gateway).forEach { emit(it, "") }
+            val rows = gateway.select("a.dlh-arow").filter { !it.isSkippableRow() }.take(6)
+            for (row in rows) {
+                val href = row.attr("href")
+                if (!href.startsWith("/file/")) continue
+                val section = row.rowLabel()
+                val hop = requestDoc(href) ?: continue
+                directVideoUrls(hop).forEach { emit(it, section) }
+                // chained gateways (e.g. One Click -> page with its own rows)
+                val nested = hop.select("a.dlh-arow").filter { !it.isSkippableRow() }.take(6)
+                for (inner in nested) {
+                    val href2 = inner.attr("href")
+                    if (!href2.startsWith("/file/")) continue
+                    val innerHop = requestDoc(href2) ?: continue
+                    directVideoUrls(innerHop).forEach { emit(it, inner.rowLabel()) }
+                }
             }
+        } catch (_: Exception) {
+            // download sections are best-effort; streams still work without them
         }
-        for (row in rows) {
-            val href = row.attr("href")
-            if (!href.startsWith("/file/")) continue
-            val hop = requestDoc(href) ?: continue
-            directFsl(hop)?.let { return it }
-        }
-        null
-    } catch (_: Exception) {
-        null
     }
 
     /** Fallback when the data payload is a detail page url instead of JSON. */
@@ -586,18 +692,11 @@ class MovieLinkBD : MainAPI() {
 
         emitStreams(master, mp4, pool, subs, audio, null, subtitleCallback, callback)
 
-        // Resolve every download section in parallel; GP/Telegram rows are skipped
-        // inside resolveDownload because neither serves a direct file.
+        // Resolve every download section in parallel; each quality button can expose
+        // several direct urls (FSL / One Click / MP4 / mirrors) and every one of them
+        // is emitted. GP promo and Telegram rows are skipped inside the resolver.
         downloads.amap { (qualityLabel, token) ->
-            val direct = resolveDownload(token)
-            if (direct != null) {
-                callback(
-                    newExtractorLink(name, "Download $qualityLabel", direct, ExtractorLinkType.VIDEO) {
-                        this.quality = getQualityFromName(qualityLabel)
-                        this.referer = activeBase ?: mainUrl
-                    }
-                )
-            }
+            resolveDownloadSections(token, qualityLabel, callback)
         }
         return true
     }
