@@ -383,26 +383,29 @@ class MovieDokanProvider : MainAPI() {
             jobs.putIfAbsent(token, payload.fileName to qualityToInt(qLabel))
         }
 
-        // 3) fallback when the iframe gave nothing: walk the /links/ chain
+        // 3) fallback when the iframe gave nothing: walk the /links/ chain —
+        //    every chain resolves concurrently, merged back sequentially so
+        //    the shared jobs map is never mutated from parallel coroutines
         if (jobs.isEmpty() && payload.links.isNotEmpty()) {
-            for (entry in payload.links) {
-                val slug = entry.slug ?: continue
-                val chain = resolveLinksChain("$mainUrl/links/$slug/") ?: continue
+            payload.links.amap { entry ->
+                val slug = entry.slug ?: return@amap null
+                val chain = resolveLinksChain("$mainUrl/links/$slug/") ?: return@amap null
                 when {
                     chain.contains("/series/") -> {
                         val files = runCatching { parseSeriesPage(app.get(chain, headers = ua).text) }
                             .getOrDefault(emptyList())
                         val target = files.firstOrNull { it.episode == payload.num }
                             ?: files.firstOrNull()
-                        target?.let {
-                            jobs[it.fileToken] = it.fileName to qualityToInt(entry.q)
-                        }
+                        target?.let { Triple(it.fileToken, it.fileName, qualityToInt(entry.q)) }
                     }
                     chain.contains("/file/") -> {
                         val token = chain.trimEnd('/').substringAfterLast('/')
-                        jobs[token] = payload.fileName to qualityToInt(entry.q)
+                        Triple(token, payload.fileName, qualityToInt(entry.q))
                     }
+                    else -> null
                 }
+            }.filterNotNull().forEach { (token, name, q) ->
+                jobs.putIfAbsent(token, name to q)
             }
         }
 
