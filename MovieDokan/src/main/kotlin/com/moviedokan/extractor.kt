@@ -733,7 +733,7 @@ class GoFile : GoFileBase()
 
 open class XCloudBase : ExtractorApi() {
     override var name = "XCloud"
-    override var mainUrl = "xcloud."
+    override var mainUrl = "xcloud.*"
     override val requiresReferer = false
 
     companion object {
@@ -869,5 +869,5 @@ open class XCloudBase : ExtractorApi() {
 class XCloud : XCloudBase()
 
 class XCloudMirror : XCloudBase() {
-    override var mainUrl = "xcloud"
+    override var mainUrl = "*.xcloud.*"
 }
