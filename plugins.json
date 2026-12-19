@@ -21,6 +21,26 @@
         "fileHash": "sha256-a2036e759939e423d10d0719fb0fce47d99cff10c56a93902b512a1ef5366123"
     },
     {
+        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/Einthusan.cs3",
+        "status": 1,
+        "version": 1,
+        "name": "Einthusan",
+        "internalName": "Einthusan",
+        "authors": [
+            "senkuboy0-cyber"
+        ],
+        "description": "Einthusan movies (Bengali, Hindi, Tamil, Telugu) in HD and UltraHD with TMDB artwork",
+        "fileSize": 28610,
+        "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
+        "language": "bn",
+        "tvTypes": [
+            "Movie"
+        ],
+        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/Einthusan/icon.png",
+        "apiVersion": 1,
+        "fileHash": "sha256-27613e7c540e75e84883ba5f5d40f592e470ea0d4d2f9c55f127619faabcf0cf"
+    },
+    {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/FourKHDHub.cs3",
         "status": 1,
         "version": 6,
