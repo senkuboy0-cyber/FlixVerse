@@ -2,10 +2,24 @@ package com.einthusan
 
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
+import kotlinx.coroutines.delay
 import org.jsoup.nodes.Document
 
 private const val USER_AGENT =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+
+/**
+ * The site rate-limits bursts: listing pages requested too fast in parallel come back
+ * without their section markup (one category loads, the next stays empty), and the CDN
+ * 403s an HLS playlist requested right after earlier ones. Therefore every call goes
+ * through [getDoc] (retry with growing delays, validated against a required element)
+ * and explicit spacing delays are added between listing / search / tier calls.
+ */
+private const val CALL_DELAY_MS = 500L
+private val RETRY_DELAYS_MS = longArrayOf(600L, 1500L, 3000L, 5000L)
+
+/** cdn1 is what the site itself hands out in every server-minted link. */
+private const val DEFAULT_CDN = "https://cdn1.einthusan.io"
 
 /**
  * Einthusan (einthusan.tv) - Indian movies in eight languages, served from einthusan CDN.
@@ -21,7 +35,11 @@ private const val USER_AGENT =
  *   IP host that must be replaced by a pinged CDN host (cdn1..cdn4.einthusan.io/ping.m4v).
  *   The link tokens (e= + md5=) expire in a few minutes, so links are resolved at play time.
  * - &uhd=true on the watch page serves the UltraHD/True4K encode (B<ID>.mp4 instead of
- *   D<ID>.mp4) whenever the movie has one; otherwise the player attributes come back empty.
+ *   D<ID>.mp4) whenever the movie has one; otherwise the player attributes come back
+ *   empty (new blockbusters can even show the "Go Premium" page - premium-only tier).
+ * - The direct MP4 endpoint never rate-limits; the HLS playlist endpoint can briefly
+ *   403 right after other HLS calls, so links are emitted with MP4 first and requests
+ *   stay spaced out.
  */
 class EinthusanProvider : MainAPI() {
     override var mainUrl = "https://einthusan.tv"
@@ -53,13 +71,32 @@ class EinthusanProvider : MainAPI() {
         else
             "$mainUrl/movie/results/?lang=$lang&find=Recent&page=$page"
 
+    /**
+     * GET with retries until the response really contains the expected element.
+     * Rate-limited / challenge responses never contain it, so the marker doubles as
+     * the validity check. [tries] counts the attempts; 0 means no retry.
+     */
+    private suspend fun getDoc(url: String, marker: String, tries: Int = RETRY_DELAYS_MS.size + 1): Document? {
+        for (attempt in 1..tries) {
+            if (attempt > 1) delay(RETRY_DELAYS_MS[attempt - 2])
+            val res = runCatching { app.get(url, headers = headers) }.getOrNull() ?: continue
+            if (res.code != 200) continue
+            val doc = res.document
+            if (doc.selectFirst(marker) != null) return doc
+        }
+        return null
+    }
+
     // ---------------- Home ----------------
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val (kind, lang) = request.data.split("|")
         val safePage = page.coerceAtLeast(1)
-        val doc = app.get(resultsUrl(kind, lang, safePage), headers = headers).document
-        val (items, lastPage) = doc.parseResults()
+        // Space out the category calls so every category fills instead of the
+        // site's rate limiter silently dropping some of them.
+        delay(CALL_DELAY_MS)
+        val doc = getDoc(resultsUrl(kind, lang, safePage), "#UIMovieSummary")
+        val (items, lastPage) = doc?.parseResults() ?: (emptyList<SearchResponse>() to null)
         val hasMore = lastPage?.let { safePage < it } ?: items.isNotEmpty()
         return newHomePageResponse(HomePageList(request.name, items), hasMore)
     }
@@ -69,18 +106,17 @@ class EinthusanProvider : MainAPI() {
     override suspend fun search(query: String, page: Int): SearchResponseList {
         val q = java.net.URLEncoder.encode(query, "UTF-8")
         val safePage = page.coerceAtLeast(1)
-        val results = searchLangs.amap { lang ->
-            runCatching {
-                val doc = app.get(
-                    "$mainUrl/movie/results/?lang=$lang&find=Title&query=$q&page=$safePage",
-                    headers = headers
-                ).document
-                doc.parseResults()
-            }.getOrElse { emptyList<SearchResponse>() to null }
+        val items = mutableListOf<SearchResponse>()
+        var hasMore = false
+        // Sequential with a delay per language: four parallel searches trip the limiter.
+        for (lang in searchLangs) {
+            delay(CALL_DELAY_MS)
+            val doc = getDoc("$mainUrl/movie/results/?lang=$lang&find=Title&query=$q&page=$safePage", "#UIMovieSummary")
+            val (langItems, lastPage) = doc?.parseResults() ?: (emptyList<SearchResponse>() to null)
+            items += langItems
+            if ((lastPage ?: 0) > safePage) hasMore = true
         }
-        val items = results.flatMap { it.first }.distinctBy { it.url }
-        val hasMore = results.any { (it.second ?: 0) > safePage }
-        return newSearchResponseList(items, hasMore)
+        return newSearchResponseList(items.distinctBy { it.url }, hasMore)
     }
 
     /**
@@ -112,10 +148,12 @@ class EinthusanProvider : MainAPI() {
     // ---------------- Details ----------------
 
     override suspend fun load(url: String): LoadResponse {
-        val doc = app.get(url, headers = headers).document
+        // Details page: the player only exists for anonymously watchable titles.
+        val doc = getDoc(url, "#UIVideoPlayer") ?: app.get(url, headers = headers).document
         val player = doc.selectFirst("#UIVideoPlayer")
+            ?: throw IllegalStateException("No anonymous stream for this title (premium-only on the site)")
         // Site title kept untouched (e.g. "Adhikar (1939)"); only the TMDB search cleans it.
-        val title = player?.attr("data-content-title")?.trim()?.ifBlank { null }
+        val title = player.attr("data-content-title").trim().ifBlank { null }
             ?: doc.selectFirst("h1")?.text()?.trim()?.ifBlank { null }
             ?: "Unknown"
         val year = Regex("\\((\\d{4})\\)").find(title)?.groupValues?.get(1)?.toIntOrNull()
@@ -152,34 +190,41 @@ class EinthusanProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val base = if (data.contains("?")) data else "$data?lang=bengali"
-        // Every existing video URL: base tier (mp4 + hls) and the UltraHD/True4K tier when present.
-        emitTier(base, callback)
-        emitTier("$base&uhd=true", callback)
+        val cdn = workingCdn()
+        // Every existing video URL: base tier (mp4 + hls) and the UltraHD/True4K tier
+        // when present. Both tiers resolve fresh at play time (short-lived tokens) and
+        // are spaced out so the CDN never 403s them.
+        emitTier(base, cdn, callback)
+        delay(CALL_DELAY_MS)
+        emitTier("$base&uhd=true", cdn, callback)
         return true
     }
 
-    private suspend fun emitTier(url: String, callback: (ExtractorLink) -> Unit) {
-        runCatching {
-            val doc = app.get(url, headers = headers).document
-            val player = doc.selectFirst("#UIVideoPlayer") ?: return
-            val mp4 = player.attr("data-mp4-link").trim()
-            val hls = player.attr("data-hls-link").trim()
-            // A movie without an UltraHD variant returns an empty player on &uhd=true.
-            if (mp4.isBlank() && hls.isBlank()) return
-            val label = qualityLabel(doc.title())
-            val quality = getQualityFromName(label.second)
-            val cdn = workingCdn()
-            if (mp4.isNotBlank()) callback(
-                newExtractorLink("Einthusan", "Einthusan · ${label.first}", rewriteHost(cdn, mp4), ExtractorLinkType.VIDEO) {
-                    this.quality = quality
-                }
-            )
-            if (hls.isNotBlank()) callback(
-                newExtractorLink("Einthusan", "Einthusan · ${label.first} (HLS)", rewriteHost(cdn, hls), ExtractorLinkType.M3U8) {
-                    this.quality = quality
-                }
-            )
-        }
+    private suspend fun emitTier(url: String, cdn: String?, callback: (ExtractorLink) -> Unit) {
+        // Two tries: the tier page either works at once or (rarely) is rate limited.
+        val doc = getDoc(url, "#UIVideoPlayer", tries = 2) ?: return
+        val player = doc.selectFirst("#UIVideoPlayer") ?: return
+        val mp4 = player.attr("data-mp4-link").trim()
+        val hls = player.attr("data-hls-link").trim()
+        // A movie without an UltraHD variant (or a premium-gated one) has no player attrs.
+        if (mp4.isBlank() && hls.isBlank()) return
+        val label = qualityLabel(doc.title())
+        val quality = getQualityFromName(label.second)
+        // The page host is a decoy IP; replace it with a real CDN host. Never emit the
+        // decoy link - that is what made players fail with connection errors.
+        val host = cdn ?: DEFAULT_CDN
+        if (mp4.isNotBlank()) callback(
+            newExtractorLink("Einthusan", "Einthusan · ${label.first}", rewriteHost(host, mp4), ExtractorLinkType.VIDEO) {
+                this.quality = quality
+                this.referer = "$mainUrl/"
+            }
+        )
+        if (hls.isNotBlank()) callback(
+            newExtractorLink("Einthusan", "Einthusan · ${label.first} (HLS)", rewriteHost(host, hls), ExtractorLinkType.M3U8) {
+                this.quality = quality
+                this.referer = "$mainUrl/"
+            }
+        )
     }
 
     /** "Kidnap (2019) Bengali in HD - Einthusan" -> ("HD", "720p"); also SD / Ultra HD / True 4K. */
@@ -191,15 +236,18 @@ class EinthusanProvider : MainAPI() {
     }
 
     /** The page carries a fake IP host; the real host is a pinged cdn1..cdn4.einthusan.io. */
-    private fun rewriteHost(cdn: String?, link: String): String =
-        if (cdn != null) Regex("^https?://[^/]+").replace(link, cdn) else link
+    private fun rewriteHost(cdn: String, link: String): String =
+        Regex("^https?://[^/]+").replace(link, cdn)
 
+    /** HEAD ping first, then GET ping (some networks block HEAD). Falls back to cdn1. */
     private suspend fun workingCdn(): String? {
         for (n in 1..4) {
             val cdn = "https://cdn$n.einthusan.io"
-            runCatching {
-                if (app.head("$cdn/ping.m4v", headers = headers, timeout = 5000L).isSuccessful) return cdn
-            }
+            val ok = runCatching {
+                app.head("$cdn/ping.m4v", headers = headers, timeout = 5000L).isSuccessful ||
+                    app.get("$cdn/ping.m4v", headers = headers, timeout = 5000L).isSuccessful
+            }.getOrDefault(false)
+            if (ok) return cdn
         }
         return null
     }
