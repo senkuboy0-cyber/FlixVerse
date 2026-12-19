@@ -39,6 +39,7 @@ jobs:
           ./gradlew StoryTv:make
           ./gradlew MovieLinkBD:make
           ./gradlew MovieDokan:make
+          ./gradlew Einthusan:make
           ./gradlew makePluginsJson
           mkdir -p build
           cp Mlsbd/build/*.cs3 build/
@@ -49,6 +50,7 @@ jobs:
           cp StoryTv/build/*.cs3 build/
           cp MovieLinkBD/build/*.cs3 build/
           cp MovieDokan/build/*.cs3 build/
+          cp Einthusan/build/*.cs3 build/
           echo '{
             "name": "FlixVerse",
             "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/assets/icons/transparency.png",
