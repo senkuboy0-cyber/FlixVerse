@@ -75,13 +75,24 @@ class EinthusanProvider : MainAPI() {
      * GET with retries until the response really contains the expected element.
      * Rate-limited / challenge responses never contain it, so the marker doubles as
      * the validity check. [tries] counts the attempts; 0 means no retry.
+     * [goPremiumFastFail]: the site answers premium-gated tiers with a "Go Premium"
+     * page (sometimes redirected to /buy/) that can never contain [marker] - stop
+     * retrying at once instead of burning the full backoff on a guaranteed miss.
      */
-    private suspend fun getDoc(url: String, marker: String, tries: Int = RETRY_DELAYS_MS.size + 1): Document? {
+    private suspend fun getDoc(
+        url: String,
+        marker: String,
+        tries: Int = RETRY_DELAYS_MS.size + 1,
+        goPremiumFastFail: Boolean = false
+    ): Document? {
         for (attempt in 1..tries) {
             if (attempt > 1) delay(RETRY_DELAYS_MS[attempt - 2])
             val res = runCatching { app.get(url, headers = headers) }.getOrNull() ?: continue
             if (res.code != 200) continue
             val doc = res.document
+            if (goPremiumFastFail && (res.url.contains("/buy/") ||
+                        doc.title().contains("Go Premium", ignoreCase = true))
+            ) return null
             if (doc.selectFirst(marker) != null) return doc
         }
         return null
@@ -149,7 +160,8 @@ class EinthusanProvider : MainAPI() {
 
     override suspend fun load(url: String): LoadResponse {
         // Details page: the player only exists for anonymously watchable titles.
-        val doc = getDoc(url, "#UIVideoPlayer") ?: app.get(url, headers = headers).document
+        val doc = getDoc(url, "#UIVideoPlayer", goPremiumFastFail = true)
+            ?: app.get(url, headers = headers).document
         val player = doc.selectFirst("#UIVideoPlayer")
             ?: throw IllegalStateException("No anonymous stream for this title (premium-only on the site)")
         // Site title kept untouched (e.g. "Adhikar (1939)"); only the TMDB search cleans it.
@@ -202,7 +214,8 @@ class EinthusanProvider : MainAPI() {
 
     private suspend fun emitTier(url: String, cdn: String?, callback: (ExtractorLink) -> Unit) {
         // Two tries: the tier page either works at once or (rarely) is rate limited.
-        val doc = getDoc(url, "#UIVideoPlayer", tries = 2) ?: return
+        // Premium-gated tiers answer with a Go Premium page - fail at once (fast-skip).
+        val doc = getDoc(url, "#UIVideoPlayer", tries = 2, goPremiumFastFail = true) ?: return
         val player = doc.selectFirst("#UIVideoPlayer") ?: return
         val mp4 = player.attr("data-mp4-link").trim()
         val hls = player.attr("data-hls-link").trim()
