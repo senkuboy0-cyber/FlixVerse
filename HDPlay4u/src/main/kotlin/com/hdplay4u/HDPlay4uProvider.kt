@@ -1,6 +1,5 @@
 package com.hdplay4u
 
-import android.content.Context
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.fasterxml.jackson.databind.DeserializationFeature
@@ -478,12 +477,5 @@ class HDPlay4uProvider : MainAPI() {
         } catch (_: Exception) {
             false
         }
-    }
-}
-
-@CloudstreamPlugin
-class HDPlay4uPlugin : Plugin() {
-    override fun load(context: Context) {
-        registerMainAPI(HDPlay4uProvider())
     }
 }
