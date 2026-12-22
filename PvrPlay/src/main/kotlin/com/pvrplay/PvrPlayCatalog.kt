@@ -1,0 +1,403 @@
+package com.pvrplay
+
+import com.fasterxml.jackson.databind.JsonNode
+import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.utils.*
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.net.URLEncoder
+
+/**
+ * Main page catalogs for PvrPlay.
+ *
+ * The site renders these pages from the TMDB API directly (its player bundle embeds
+ * a public TMDB key and calls api.themoviedb.org/3 with language=en-US), so this
+ * extension reads the exact same endpoints instead of scraping shimmer skeletons:
+ *   Movies    -> /movie/now_playing                     (site "All Movies" grid)
+ *   TV Shows  -> /tv/popular                            (site "All TV Shows" grid)
+ *   Trending  -> /trending/all/week                     (site "TRENDING THIS WEEK")
+ *   Platform  -> /discover/{movie,tv}?with_watch_providers=ID&watch_region=US
+ *   Genre     -> /discover/{movie,tv}?with_genres=ID&sort_by=popularity.desc
+ *
+ * Platform and genre pages show movie AND series sections, so both discover calls
+ * are merged into one page. itemToSearchResult builds the short site URL
+ * /movie/{id} or /tv/{id}; the site parses the trailing number as the TMDB id.
+ */
+object PvrPlayCatalog {
+    private const val API = PvrPlayTmdb.API
+    private const val KEY = PvrPlayTmdb.KEY
+    const val IMG_POSTER = "https://image.tmdb.org/t/p/w342"
+
+    private const val UA =
+        "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+
+    private val headers = mapOf("User-Agent" to UA, "Accept" to "application/json")
+
+    /** One TMDB list call; null when the network or parsing fails. */
+    private suspend fun tmdbList(path: String): JsonNode? = try {
+        val url = StringBuilder("$API$path")
+        url.append(if (path.contains('?')) '&' else '?')
+        url.append("api_key=").append(KEY).append("&language=en-US")
+        mapperNode(app.get(url.toString(), headers = headers).text)
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun mapperNode(text: String): JsonNode? = try {
+        PvrPlayTmdb.mapper.readTree(text)
+    } catch (_: Exception) {
+        null
+    }
+
+    /** Convert a TMDB item node to a cloudstream search result with the short site URL. */
+    fun itemToSearchResult(base: String, item: JsonNode, fallbackType: String?): SearchResponse? {
+        val id = item.path("id").asInt(0)
+        if (id <= 0) return null
+
+        val mediaType = item.path("media_type").asText("").ifBlank { fallbackType.orEmpty() }
+        // Skip non movie/tv entries (person results from multi search, etc.).
+        if (mediaType.isNotBlank() && !mediaType.equals("movie", true) && !mediaType.equals("tv", true)) return null
+        val isTv = when {
+            mediaType.equals("tv", true) -> true
+            mediaType.equals("movie", true) -> false
+            item.has("first_air_date") && item.has("name") && !item.has("title") -> true
+            else -> false
+        }
+        val title = item.path("title").asText("").ifBlank { item.path("name").asText("") }.trim()
+        if (title.isBlank()) return null
+
+        val href = if (isTv) "$base/tv/$id" else "$base/movie/$id"
+        val poster = item.path("poster_path").asText("")
+            .takeIf { it.isNotBlank() }?.let { "$IMG_POSTER$it" }
+        val year = (item.path("release_date").asText("")
+            .ifBlank { item.path("first_air_date").asText("") }).take(4).toIntOrNull()
+
+        return if (isTv) {
+            newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
+                this.posterUrl = poster
+                this.year = year
+            }
+        } else {
+            newMovieSearchResponse(title, href, TvType.Movie) {
+                this.posterUrl = poster
+                this.year = year
+            }
+        }
+    }
+
+    private fun hasMore(node: JsonNode?, page: Int): Boolean {
+        val total = node?.path("total_pages")?.asInt(1) ?: 1
+        return page < total.coerceAtMost(500)
+    }
+
+    /** One TMDB endpoint, one list. */
+    private suspend fun single(base: String, path: String, page: Int, fallbackType: String): Pair<List<SearchResponse>, Boolean> {
+        val node = tmdbList("$path?page=$page")
+        val items = node?.path("results")?.mapNotNull { itemToSearchResult(base, it, fallbackType) }.orEmpty()
+        return items to (items.isNotEmpty() && hasMore(node, page))
+    }
+
+    /** Two TMDB endpoints (movie + tv), one merged list. */
+    private suspend fun merged(
+        base: String,
+        moviePath: String,
+        tvPath: String,
+        page: Int,
+    ): Pair<List<SearchResponse>, Boolean> {
+        val movieNode = tmdbList("$moviePath&page=$page")
+        val tvNode = tmdbList("$tvPath&page=$page")
+        val items = (movieNode?.path("results")?.mapNotNull { itemToSearchResult(base, it, "movie") }.orEmpty()) +
+            (tvNode?.path("results")?.mapNotNull { itemToSearchResult(base, it, "tv") }.orEmpty())
+        return items to (items.isNotEmpty() && (hasMore(movieNode, page) || hasMore(tvNode, page)))
+    }
+
+    /** Main page entry: request.data is one of the mainPage data strings. */
+    suspend fun catalogPage(base: String, data: String, page: Int): Pair<List<SearchResponse>, Boolean> {
+        val clean = data.trim()
+        return when {
+            clean == "movies" -> single(base, "/movie/now_playing", page, "movie")
+            clean == "tv-shows" -> single(base, "/tv/popular", page, "tv")
+            clean == "trending" -> single(base, "/trending/all/week", page, null)
+            clean.startsWith("platform/") -> {
+                val provider = clean.substringAfter("platform/").substringBefore('?').trim()
+                if (provider.toIntOrNull() == null) emptyList<SearchResponse>() to false
+                else merged(
+                    base,
+                    "/discover/movie?with_watch_providers=$provider&watch_region=US&sort_by=popularity.desc",
+                    "/discover/tv?with_watch_providers=$provider&watch_region=US&sort_by=popularity.desc",
+                    page,
+                )
+            }
+            clean.startsWith("genre/") -> {
+                val genre = clean.substringAfter("genre/").substringBefore('?').trim()
+                if (genre.toIntOrNull() == null) emptyList<SearchResponse>() to false
+                else merged(
+                    base,
+                    "/discover/movie?with_genres=$genre&sort_by=popularity.desc",
+                    "/discover/tv?with_genres=$genre&sort_by=popularity.desc",
+                    page,
+                )
+            }
+            else -> emptyList<SearchResponse>() to false
+        }
+    }
+
+    /** Site search API (TMDB multi search on the site backend). */
+    suspend fun siteSearch(base: String, query: String, page: Int): Pair<List<SearchResponse>, Int> {
+        val text = try {
+            app.get(
+                "$base/api/search?q=${URLEncoder.encode(query, "UTF-8")}&page=$page",
+                headers = headers,
+            ).text
+        } catch (_: Exception) {
+            return emptyList<SearchResponse>() to 1
+        }
+        val node = mapperNode(text)
+        val items = node?.path("results")
+            ?.mapNotNull { itemToSearchResult(base, it, null) }
+            .orEmpty()
+        val totalPages = node?.path("total_pages")?.asInt(1) ?: 1
+        return items to totalPages
+    }
+}
+
+/**
+ * Stream source extraction from the embed player backend (embed.reelsdownload.online).
+ *
+ * Verified endpoints (movie and series):
+ *   GET  /api/cineverse-extract  -> {found, sources:[{url,type,quality,label,tracks[]}]}
+ *       the only server that carries subtitle tracks (English SDH VTT).
+ *   GET  /api/cinemaos-extract   -> concatenated JSON objects, one MovieBoxV2 mp4
+ *       source per object, last object {done:true}.
+ *   POST /api/client-resolve     -> state loop; the server hands the client small
+ *       fetch jobs (HDVB player page -> playlist -> per-audio lists -> master m3u8),
+ *       the client fetches them and posts the bodies back until {done:true}.
+ *       Multi audio HLS (Hindi, Bengali, Tamil, Telugu, Kannada, Malayalam).
+ */
+object PvrPlaySources {
+    const val EMBED = "https://embed.reelsdownload.online"
+    const val PLAYER_KEY = "k_bf0ab0853bce46e3d90b256b"
+
+    const val UA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+
+    data class SubTrack(val url: String, val label: String)
+    data class SrcItem(
+        val label: String,
+        val url: String,
+        val type: String?,
+        val quality: String?,
+        val tracks: List<SubTrack> = emptyList(),
+    )
+
+    /** Referer the embed APIs expect (same one the browser player sends). */
+    fun playerReferer(tmdbId: Int): String = "$EMBED/player/$tmdbId"
+
+    fun embedHeaders(tmdbId: Int): Map<String, String> = mapOf(
+        "User-Agent" to UA,
+        "Accept" to "application/json",
+        "Referer" to playerReferer(tmdbId),
+    )
+
+    private fun node(text: String): JsonNode? = try {
+        PvrPlayTmdb.mapper.readTree(text)
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun srcFrom(s: JsonNode): SrcItem? {
+        val url = s.path("url").asText("")
+        if (!url.startsWith("http")) return null
+        val label = listOf(
+            s.path("scraperName").asText("").trim(),
+            s.path("label").asText("").trim(),
+        ).filter { it.isNotBlank() }.joinToString(" · ")
+            .ifBlank { s.path("id").asText("").ifBlank { "Server" } }
+        val tracks = s.path("tracks")
+            .mapNotNull { t ->
+                val tUrl = t.path("url").asText("")
+                if (tUrl.startsWith("http")) {
+                    SubTrack(tUrl, t.path("label").asText("").ifBlank { "Subtitle" })
+                } else null
+            }
+        return SrcItem(
+            label = label,
+            url = url,
+            type = s.path("type").asText("").ifBlank { null },
+            quality = s.path("quality").asText("").ifBlank { null },
+            tracks = tracks,
+        )
+    }
+
+    private fun sourcesOf(node: JsonNode?): List<SrcItem> =
+        node?.path("sources")?.mapNotNull { srcFrom(it) }.orEmpty()
+
+    private fun query(type: String, tmdbId: Int, season: Int?, episode: Int?): String = buildString {
+        append("type=").append(type).append("&tmdb_id=").append(tmdbId)
+        if (type == "tv" && season != null && episode != null) {
+            append("&season=").append(season).append("&episode=").append(episode)
+        }
+    }
+
+    /** CineVerse HLS server; carries the subtitle tracks. */
+    suspend fun cineverse(type: String, tmdbId: Int, season: Int?, episode: Int?): List<SrcItem> {
+        val text = try {
+            app.get(
+                "$EMB/api/cineverse-extract?${query(type, tmdbId, season, episode)}",
+                headers = embedHeaders(tmdbId),
+            ).text
+        } catch (_: Exception) {
+            return emptyList()
+        }
+        return sourcesOf(node(text))
+    }
+
+    /**
+     * MovieBoxV2 mp4 servers. The response is a stream of adjacent JSON objects,
+     * each {source:{...}} plus a final {done:true} marker.
+     */
+    suspend fun moviebox(type: String, tmdbId: Int, season: Int?, episode: Int?): List<SrcItem> {
+        val text = try {
+            app.get(
+                "$EMB/api/cinemaos-extract?${query(type, tmdbId, season, episode)}",
+                headers = embedHeaders(tmdbId),
+            ).text
+        } catch (_: Exception) {
+            return emptyList()
+        }
+        val out = mutableListOf<SrcItem>()
+        val parser = try {
+            PvrPlayTmdb.mapper.factory.createParser(text)
+        } catch (_: Exception) {
+            return emptyList()
+        }
+        try {
+            while (parser.nextToken() != null) {
+                if (parser.currentToken() != com.fasterxml.jackson.core.JsonToken.START_OBJECT) continue
+                val obj = PvrPlayTmdb.mapper.readTree(parser) ?: continue
+                val source = obj.get("source")
+                if (source != null && !source.isNull) {
+                    srcFrom(source)?.let { out.add(it) }
+                }
+            }
+        } catch (_: Exception) {
+            // keep whatever was parsed before the failure
+        } finally {
+            runCatching { parser.close() }
+        }
+        return out
+    }
+
+    /**
+     * HDVB multi audio HLS via the client-resolve state loop (best effort).
+     * The server gives fetch jobs; we fetch them and post the bodies back.
+     */
+    suspend fun hdvb(
+        type: String,
+        tmdbId: Int,
+        season: Int?,
+        episode: Int?,
+        imdbId: String?,
+        title: String?,
+        year: Int?,
+    ): List<SrcItem> {
+        val q = buildString {
+            append(query(type, tmdbId, season, episode))
+            imdbId?.takeIf { it.isNotBlank() }?.let { append("&imdb_id=").append(URLEncoder.encode(it, "UTF-8")) }
+            title?.takeIf { it.isNotBlank() }?.let { append("&title=").append(URLEncoder.encode(it, "UTF-8")) }
+            year?.let { append("&year=").append(it) }
+        }
+
+        val collected = mutableListOf<SrcItem>()
+        var state: JsonNode? = null
+        var results: List<Map<String, String>> = emptyList()
+        val deadline = System.currentTimeMillis() + 25_000
+
+        repeat(8) {
+            if (System.currentTimeMillis() > deadline) return collected
+            val bodyText = PvrPlayTmdb.mapper.writeValueAsString(
+                linkedMapOf<String, Any?>("state" to state, "results" to results)
+            )
+            val respText = try {
+                app.post(
+                    "$EMB/api/client-resolve?$q",
+                    headers = embedHeaders(tmdbId) + mapOf("Origin" to EMBED),
+                    requestBody = bodyText.toRequestBody("application/json".toMediaType()),
+                ).text
+            } catch (_: Exception) {
+                return collected
+            }
+            val resp = node(respText) ?: return collected
+
+            collected += sourcesOf(resp)
+
+            val jobs = resp.path("fetch")
+            if (resp.path("done").asBoolean(false) || !jobs.isArray || jobs.isEmpty()) return collected
+
+            state = resp.get("state")?.takeIf { !it.isNull }?.asText()
+            results = jobs.mapNotNull { job ->
+                val jobUrl = job.path("url").asText("")
+                if (!jobUrl.startsWith("https://")) return@mapNotNull null
+
+                val jobHeaders = mutableMapOf<String, String>()
+                val headersNode = job.get("headers")
+                if (headersNode is com.fasterxml.jackson.databind.node.ObjectNode) {
+                    headersNode.fields().forEach { (k, v) ->
+                        if (v.isTextual && k.isNotBlank()) jobHeaders[k] = v.asText()
+                    }
+                }
+
+                val jobBody = try {
+                    kotlinx.coroutines.delay(250)
+                    if (job.path("method").asText("GET").equals("POST", true)) {
+                        app.post(jobUrl, headers = jobHeaders).text
+                    } else {
+                        app.get(jobUrl, headers = jobHeaders).text
+                    }
+                } catch (_: Exception) {
+                    ""
+                }
+                mapOf(
+                    "id" to job.path("id").asText(""),
+                    "status" to "200",
+                    "url" to jobUrl,
+                    "body" to jobBody.take(1_048_576),
+                )
+            }
+        }
+        return collected
+    }
+
+    private fun qualityOf(q: String?): Int {
+        val n = q?.trim()?.trimEnd('p', 'P')?.toIntOrNull() ?: 0
+        return if (n > 0) n else Qualities.Unknown.value
+    }
+
+    private fun linkType(t: String?): ExtractorLinkType =
+        if (t.equals("mp4", true)) ExtractorLinkType.VIDEO else ExtractorLinkType.M3U8
+
+    /** Emit one resolved source list as extractor links + subtitle files. */
+    fun emit(
+        sources: List<SrcItem>,
+        referer: String,
+        callback: (ExtractorLink) -> Unit,
+        subtitleCallback: (SubtitleFile) -> Unit,
+    ) {
+        for (src in sources) {
+            for (track in src.tracks) {
+                subtitleCallback(newSubtitleFile(track.label, track.url))
+            }
+            callback(
+                newExtractorLink(
+                    source = "PvrPlay",
+                    name = src.label,
+                    url = src.url,
+                    type = linkType(src.type),
+                ) {
+                    this.referer = referer
+                    this.quality = qualityOf(src.quality)
+                }
+            )
+        }
+    }
+}
