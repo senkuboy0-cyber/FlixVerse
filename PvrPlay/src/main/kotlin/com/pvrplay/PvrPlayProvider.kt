@@ -3,6 +3,13 @@ package com.pvrplay
 import com.fasterxml.jackson.databind.JsonNode
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.launch
 import okhttp3.Interceptor
 
 /**
@@ -187,11 +194,22 @@ class PvrPlayProvider : MainAPI() {
         logo: String?,
         recommendations: List<SearchResponse>,
     ): LoadResponse {
-        val seasonsCount = detail.path("number_of_seasons").asInt(1).coerceIn(1, 100)
+        // The site player only renders seasons from the TMDB "seasons" array
+        // (specials S0 are skipped there too); the 1..count range is the fallback.
+        val seasonNumbers = detail.path("seasons")
+            .filter {
+                it.path("season_number").asInt(-1) >= 1 && it.path("episode_count").asInt(0) > 0
+            }
+            .map { it.path("season_number").asInt() }
+            .distinct()
+            .ifEmpty { (1..detail.path("number_of_seasons").asInt(1).coerceIn(1, 100)).toList() }
 
-        val episodes = List(seasonsCount) { it + 1 }.amap { season ->
-            seasonEpisodes(tmdbId, season, imdbId, title, year)
-        }.flatten()
+        // Chunked fetch: one request per season, at most 8 at a time, so huge
+        // series (hundreds of episodes per season, many seasons) do not hammer
+        // the site API with dozens of concurrent calls.
+        val episodes = seasonNumbers.chunked(8).amap { chunk ->
+            chunk.amap { season -> seasonEpisodes(tmdbId, season, imdbId, title, year) }
+        }.flatten().flatten()
             .sortedWith(compareBy({ it.season }, { it.episode }))
             .distinctBy { listOf(it.season, it.episode) }
 
@@ -281,35 +299,207 @@ class PvrPlayProvider : MainAPI() {
         val year = parts.getOrNull(if (tv) 6 else 4)?.toIntOrNull()?.takeIf { it > 0 }
 
         val referer = PvrPlaySources.playerReferer(tmdbId, season, episode)
-        var found = false
 
-        suspend fun emit(sources: List<PvrPlaySources.SrcItem>) {
-            if (sources.isNotEmpty()) found = true
-            PvrPlaySources.emit(sources, referer, callback, subtitleCallback)
+        // The player page mints a signed extract ticket per title/episode and adds
+        // it to every extract call; cached 10 min. All extractors run in PARALLEL
+        // (the site fires them all at once and merges the results - a sequential
+        // MovieBox -> HDVB -> CineVerse chain let one slow scrape starve the rest,
+        // which left long-running series with "no link found").
+        val ticket = runCatching { PvrPlaySources.playerTicket(tmdbId, season, episode) }.getOrNull()
+
+        var found = false
+        val seen = HashSet<String>()
+
+        suspend fun emitList(sources: List<PvrPlaySources.SrcItem>) {
+            for (src in sources) {
+                if (!seen.add(src.url)) continue
+                val resolved = if (src.type.equals("streamtape", true)) {
+                    runCatching {
+                        PvrPlaySources.resolveStreamtape(src, type, tmdbId, season, episode, ticket, referer)
+                    }.getOrNull()
+                } else src
+                if (resolved != null && seen.add(resolved.url)) {
+                    found = true
+                    runCatching {
+                        PvrPlaySources.emit(resolved, referer, callback, subtitleCallback)
+                    }
+                }
+            }
         }
 
-        // 1) MovieBoxV2 mp4 servers (site origin first, embed fallback; multi audio, up to 4K).
-        emit(
-            runCatching {
-                PvrPlaySources.moviebox(type, tmdbId, season, episode)
-            }.getOrDefault(emptyList())
-        )
+        suspend fun runWave() {
+            coroutineScope {
+                // Single consumer: callbacks are only touched from one coroutine.
+                val results = Channel<List<PvrPlaySources.SrcItem>>(Channel.UNLIMITED)
+                val collector = launch {
+                    for (item in results) emitList(item)
+                }
+                val producers = buildList {
+                    // Gated-title pass activation (fire and forget, like the player).
+                    add(launch {
+                        runCatching { PvrPlaySources.embedPass(ticket, type, tmdbId, season, episode) }
+                    })
+                    add(launch {
+                        results.send(runCatching {
+                            PvrPlaySources.cinemaos(type, tmdbId, season, episode, imdbId, title, year, ticket, referer)
+                        }.getOrDefault(emptyList()))
+                    })
+                    add(launch {
+                        results.send(runCatching {
+                            PvrPlaySources.movieboxApi(type, tmdbId, season, episode, imdbId, title, year, ticket, referer)
+                        }.getOrDefault(emptyList()))
+                    })
+                    add(launch {
+                        results.send(runCatching {
+                            PvrPlaySources.jsonExtract(
+                                "cineverse-extract",
+                                PvrPlaySources.params(
+                                    "type" to type, "tmdb_id" to tmdbId,
+                                    "season" to if (tv) season else null,
+                                    "episode" to if (tv) episode else null,
+                                    "t" to ticket,
+                                ),
+                                referer,
+                            )
+                        }.getOrDefault(emptyList()))
+                    })
+                    add(launch {
+                        results.send(runCatching {
+                            PvrPlaySources.jsonExtract(
+                                "stream",
+                                PvrPlaySources.params(
+                                    "type" to type, "tmdb_id" to tmdbId,
+                                    "season" to if (tv) season else null,
+                                    "episode" to if (tv) episode else null,
+                                    "t" to ticket,
+                                ),
+                                referer,
+                            )
+                        }.getOrDefault(emptyList()))
+                    })
+                    add(launch {
+                        results.send(runCatching {
+                            PvrPlaySources.jsonExtract(
+                                "vidrift-extract",
+                                PvrPlaySources.params(
+                                    "type" to type, "tmdb_id" to tmdbId, "mode" to "client",
+                                    "season" to if (tv) season else null,
+                                    "episode" to if (tv) episode else null,
+                                    "t" to ticket,
+                                ),
+                                referer,
+                            )
+                        }.getOrDefault(emptyList()))
+                    })
+                    add(launch {
+                        results.send(runCatching {
+                            PvrPlaySources.jsonExtract(
+                                "vsx-extract",
+                                PvrPlaySources.params(
+                                    "type" to type, "tmdb_id" to tmdbId,
+                                    "season" to if (tv) season else null,
+                                    "episode" to if (tv) episode else null,
+                                    "t" to ticket,
+                                ),
+                                referer,
+                            )
+                        }.getOrDefault(emptyList()))
+                    })
+                    if (!title.isNullOrBlank()) {
+                        add(launch {
+                            results.send(runCatching {
+                                PvrPlaySources.jsonExtract(
+                                    "animesalt-extract",
+                                    PvrPlaySources.params(
+                                        "type" to type, "tmdb_id" to tmdbId, "title" to title,
+                                        "season" to if (tv) season else null,
+                                        "episode" to if (tv) episode else null,
+                                        "t" to ticket,
+                                    ),
+                                    referer,
+                                )
+                            }.getOrDefault(emptyList()))
+                        })
+                    }
+                    add(launch {
+                        runCatching {
+                            PvrPlaySources.hdvb(
+                                type, tmdbId, season, episode, imdbId, title, year, ticket, referer,
+                            ) { srcs -> results.send(srcs) }
+                        }
+                    })
+                }
+                producers.joinAll()
+                results.close()
+                collector.join()
+            }
+        }
 
-        // 2) HDVB multi audio HLS via the client-resolve loop (embed host, best effort).
-        emit(
-            runCatching {
-                PvrPlaySources.hdvb(type, tmdbId, season, episode, imdbId, title, year)
-            }.getOrDefault(emptyList())
-        )
+        runCatching { runWave() }
 
-        // 3) CineVerse HLS (embed host only). ALWAYS tried: the v3 "only if nothing
-        //    found" guard was a regression - MovieBox resolving on most titles kept
-        //    CineVerse from ever running, so its links disappeared from the app.
-        emit(
+        // The site keeps retrying every few seconds while it shows "Still
+        // searching..."; do one retry wave of the cheap endpoints when the first
+        // wave came back empty (the first cinemaos request can lose a server-side
+        // scrape race and answer with only {done:true}).
+        if (!found) {
+            kotlinx.coroutines.delay(4_000)
             runCatching {
-                PvrPlaySources.cineverse(type, tmdbId, season, episode)
-            }.getOrDefault(emptyList())
-        )
+                coroutineScope {
+                    val results = Channel<List<PvrPlaySources.SrcItem>>(Channel.UNLIMITED)
+                    val collector = launch {
+                        for (item in results) emitList(item)
+                    }
+                    val q = PvrPlaySources.params(
+                        "type" to type, "tmdb_id" to tmdbId,
+                        "season" to if (tv) season else null,
+                        "episode" to if (tv) episode else null,
+                        "t" to ticket,
+                    )
+                    val producers = buildList {
+                        add(launch {
+                            results.send(runCatching {
+                                PvrPlaySources.cinemaos(type, tmdbId, season, episode, imdbId, title, year, ticket, referer)
+                            }.getOrDefault(emptyList()))
+                        })
+                        add(launch {
+                            results.send(runCatching {
+                                PvrPlaySources.jsonExtract("cineverse-extract", q, referer, attempts = 1)
+                            }.getOrDefault(emptyList()))
+                        })
+                        add(launch {
+                            results.send(runCatching {
+                                PvrPlaySources.jsonExtract("stream", q, referer, attempts = 1)
+                            }.getOrDefault(emptyList()))
+                        })
+                        add(launch {
+                            results.send(runCatching {
+                                PvrPlaySources.jsonExtract("vidrift-extract", "$q&mode=client", referer, attempts = 1)
+                            }.getOrDefault(emptyList()))
+                        })
+                        if (!title.isNullOrBlank()) {
+                            add(launch {
+                                results.send(runCatching {
+                                    PvrPlaySources.jsonExtract(
+                                        "animesalt-extract",
+                                        PvrPlaySources.params(
+                                            "type" to type, "tmdb_id" to tmdbId, "title" to title,
+                                            "season" to if (tv) season else null,
+                                            "episode" to if (tv) episode else null,
+                                            "t" to ticket,
+                                        ),
+                                        referer,
+                                        attempts = 1,
+                                    )
+                                }.getOrDefault(emptyList()))
+                            })
+                        }
+                    }
+                    producers.joinAll()
+                    results.close()
+                    collector.join()
+                }
+            }
+        }
 
         return found
     }
