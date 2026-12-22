@@ -45,7 +45,7 @@ class PvrPlayProvider : MainAPI() {
     // ---------------- Home ----------------
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val (items, hasMore) = PvrPlayCatalog.catalogPage(mainUrl, request.data, page)
+        val (items, hasMore) = PvrPlayCatalog.catalogPage(this, request.data, page)
         return newHomePageResponse(HomePageList(request.name, items), hasMore)
     }
 
@@ -53,7 +53,7 @@ class PvrPlayProvider : MainAPI() {
 
     override suspend fun search(query: String, page: Int): SearchResponseList {
         if (query.isBlank()) return newSearchResponseList(emptyList(), false)
-        val (items, totalPages) = PvrPlayCatalog.siteSearch(mainUrl, query, page)
+        val (items, totalPages) = PvrPlayCatalog.siteSearch(this, query, page)
         return newSearchResponseList(items, items.isNotEmpty() && page < totalPages.coerceAtMost(500))
     }
 
@@ -78,7 +78,7 @@ class PvrPlayProvider : MainAPI() {
     // ---------------- Details ----------------
 
     private fun scoreOf(detail: JsonNode?): Score? =
-        detail?.path("vote_average")?.takeIf { !it.isNull && it.isNumber }
+        detail?.path("vote_average")?.takeIf { !it.isNull() && it.isNumber }
             ?.asDouble()?.let { Score.from10(String.format(java.util.Locale.US, "%.1f", it)) }
 
     private fun yearOf(detail: JsonNode?): Int? =
@@ -132,7 +132,7 @@ class PvrPlayProvider : MainAPI() {
 
         // "More like this" from the site detail response (same media type).
         val recommendations = detail.path("similar")
-            .mapNotNull { PvrPlayCatalog.itemToSearchResult(mainUrl, it, kind) }
+            .mapNotNull { PvrPlayCatalog.itemToSearchResult(this, it, kind) }
             .filter { it.url != url }
 
         return if (isTv) loadSeries(detail, title, year, tmdbId, imdbId, backdrop, logo, recommendations)
@@ -166,7 +166,7 @@ class PvrPlayProvider : MainAPI() {
     ): LoadResponse {
         val seasonsCount = detail.path("number_of_seasons").asInt(1).coerceIn(1, 100)
 
-        val episodes = (1..seasonsCount).amap { season ->
+        val episodes = List(seasonsCount) { it + 1 }.amap { season ->
             seasonEpisodes(tmdbId, season, imdbId)
         }.flatten()
             .sortedWith(compareBy({ it.season }, { it.episode }))
@@ -247,7 +247,7 @@ class PvrPlayProvider : MainAPI() {
         val referer = PvrPlaySources.playerReferer(tmdbId)
         var found = false
 
-        fun emit(sources: List<PvrPlaySources.SrcItem>) {
+        suspend fun emit(sources: List<PvrPlaySources.SrcItem>) {
             if (sources.isNotEmpty()) found = true
             PvrPlaySources.emit(sources, referer, callback, subtitleCallback)
         }
