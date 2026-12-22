@@ -171,13 +171,19 @@ object PvrPlayCatalog {
  *
  * Verified endpoints (movie and series):
  *   GET  /api/cineverse-extract  -> {found, sources:[{url,type,quality,label,tracks[]}]}
- *       the only server that carries subtitle tracks (English SDH VTT).
- *   GET  /api/cinemaos-extract   -> concatenated JSON objects, one MovieBoxV2 mp4
- *       source per object, last object {done:true}.
+ *       HLS server, carries subtitle tracks. Its playback token is signed for the
+ *       site scraper IP, so it may remote-error; kept for parity with the site.
+ *   GET  /api/cinemaos-extract   -> newline separated JSON objects, one MovieBoxV2
+ *       mp4 source per object (multi audio, up to 4K), last object {done:true}.
+ *       The mp4 CDN answers 429 to requests carrying a Referer, so these links
+ *       are emitted without one.
  *   POST /api/client-resolve     -> state loop; the server hands the client small
- *       fetch jobs (HDVB player page -> playlist -> per-audio lists -> master m3u8),
- *       the client fetches them and posts the bodies back until {done:true}.
- *       Multi audio HLS (Hindi, Bengali, Tamil, Telugu, Kannada, Malayalam).
+ *       fetch jobs (HDVB player page -> audio list -> per-audio playlists ->
+ *       master m3u8), the client fetches them and posts the bodies back until
+ *       {done:true}. Rate limited jobs answer a 1-byte "7" and are retried.
+ *       The final m3u8 token is signed for the fetching client IP, so playback
+ *       works from the same device. Multi audio HLS (Hindi, Bengali, Tamil,
+ *       Telugu, Kannada, Malayalam, ...).
  */
 object PvrPlaySources {
     const val EMBED = "https://embed.reelsdownload.online"
@@ -210,26 +216,74 @@ object PvrPlaySources {
         null
     }
 
+    /**
+     * Split a stream of adjacent JSON objects (separated by nothing, spaces or
+     * newlines) into single-object strings. readTree(String) only parses the first
+     * root value, so this split is required to read every {source:{...}} object.
+     */
+    private fun splitJsonObjects(text: String): List<String> {
+        val out = mutableListOf<String>()
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var start = -1
+        for (i in text.indices) {
+            val c = text[i]
+            if (inString) {
+                when {
+                    escaped -> escaped = false
+                    c == '\\' -> escaped = true
+                    c == '"' -> inString = false
+                }
+                continue
+            }
+            when (c) {
+                '"' -> inString = true
+                '{' -> {
+                    if (depth++ == 0) start = i
+                }
+                '}' -> {
+                    if (depth > 0 && --depth == 0 && start >= 0) {
+                        out.add(text.substring(start, i + 1))
+                        start = -1
+                    }
+                }
+            }
+        }
+        return out
+    }
+
     private fun srcFrom(s: JsonNode): SrcItem? {
         val url = s.path("url").asText("")
         if (!url.startsWith("http")) return null
-        val label = listOf(
-            s.path("scraperName").asText("").trim(),
-            s.path("label").asText("").trim(),
-        ).filter { it.isNotBlank() }.joinToString(" · ")
-            .ifBlank { s.path("id").asText("").ifBlank { "Server" } }
+        val scraper = s.path("scraperName").asText("").trim()
+        val rawLabel = s.path("label").asText("").trim()
+        val quality = s.path("quality").asText("").trim()
+        // Unique display name per source + quality so nothing collapses in the app.
+        val base = when {
+            scraper.isBlank() -> rawLabel
+            rawLabel.isBlank() -> scraper
+            rawLabel.startsWith(scraper) -> rawLabel
+            else -> "$scraper $rawLabel"
+        }.ifBlank { s.path("id").asText("").ifBlank { "Server" } }
+        val label = if (quality.isBlank()) base else "$base · $quality"
         val tracks = s.path("tracks")
             .mapNotNull { t ->
                 val tUrl = t.path("url").asText("")
-                if (tUrl.startsWith("http")) {
-                    SubTrack(tUrl, t.path("label").asText("").ifBlank { "Subtitle" })
-                } else null
+                val abs = when {
+                    tUrl.startsWith("http") -> tUrl
+                    // Subtitle endpoints can be relative to the embed host.
+                    tUrl.startsWith("/") -> "$EMBED$tUrl"
+                    else -> return@mapNotNull null
+                }
+                val lang = t.path("lang").asText("").trim()
+                SubTrack(abs, t.path("label").asText("").trim().ifBlank { lang.ifBlank { "Subtitle" } })
             }
         return SrcItem(
             label = label,
             url = url,
             type = s.path("type").asText("").ifBlank { null },
-            quality = s.path("quality").asText("").ifBlank { null },
+            quality = quality.ifBlank { null },
             tracks = tracks,
         )
     }
@@ -258,9 +312,9 @@ object PvrPlaySources {
     }
 
     /**
-     * MovieBoxV2 mp4 servers. The response is a stream of adjacent JSON objects,
-     * each {source:{...}} plus a final {done:true} marker. The objects are wrapped
-     * into a JSON array so one readTree call can parse the whole response.
+     * MovieBoxV2 mp4 servers (multi audio, up to 4K). The response is a stream of
+     * JSON objects separated by newlines, each {source:{...}} plus a final
+     * {done:true} marker, so every object is split out before parsing.
      */
     suspend fun moviebox(type: String, tmdbId: Int, season: Int?, episode: Int?): List<SrcItem> {
         val text = try {
@@ -271,15 +325,11 @@ object PvrPlaySources {
         } catch (_: Exception) {
             return emptyList()
         }
-        if (!text.startsWith("{")) return emptyList()
-        val wrapped = if (text.contains("}{")) "[${
-            text.replace(Regex("\\}\\s*\\{"), "},{")
-        }]" else text
-        val node = node(wrapped) ?: return emptyList()
+        if (!text.trimStart().startsWith("{")) return emptyList()
         val out = mutableListOf<SrcItem>()
-        val entries = if (node.isArray) node else listOf(node)
-        for (obj in entries) {
-            val source = obj.get("source")
+        for (obj in splitJsonObjects(text)) {
+            val node = node(obj) ?: continue
+            val source = node.get("source")
             if (source != null && source.isObject) {
                 srcFrom(source)?.let { out.add(it) }
             }
@@ -310,9 +360,9 @@ object PvrPlaySources {
         val collected = mutableListOf<SrcItem>()
         var state: String? = null
         var results: List<Map<String, String>> = emptyList()
-        val deadline = System.currentTimeMillis() + 25_000
+        val deadline = System.currentTimeMillis() + 45_000
 
-        repeat(8) {
+        repeat(12) {
             if (System.currentTimeMillis() > deadline) return collected
             val bodyText = PvrPlayTmdb.mapper.writeValueAsString(
                 linkedMapOf<String, Any?>("state" to state, "results" to results)
@@ -346,15 +396,24 @@ object PvrPlaySources {
                     }
                 }
 
-                val jobBody = try {
-                    kotlinx.coroutines.delay(250)
-                    if (job.path("method").asText("GET").equals("POST", true)) {
-                        app.post(jobUrl, headers = jobHeaders).text
-                    } else {
-                        app.get(jobUrl, headers = jobHeaders).text
+                // The server rate limits job fetches with a 1-byte "7" body.
+                // Slow down between fetches and retry the throttled ones.
+                var jobBody = ""
+                var attempts = 0
+                while (attempts < 3) {
+                    kotlinx.coroutines.delay(1_000)
+                    attempts++
+                    jobBody = try {
+                        if (job.path("method").asText("GET").equals("POST", true)) {
+                            app.post(jobUrl, headers = jobHeaders).text
+                        } else {
+                            app.get(jobUrl, headers = jobHeaders).text
+                        }
+                    } catch (_: Exception) {
+                        ""
                     }
-                } catch (_: Exception) {
-                    ""
+                    if (jobBody.trim() != "7") break
+                    kotlinx.coroutines.delay(1_500)
                 }
                 mapOf(
                     "id" to job.path("id").asText(""),
@@ -386,6 +445,9 @@ object PvrPlaySources {
             for (track in src.tracks) {
                 subtitleCallback(newSubtitleFile(track.label, track.url))
             }
+            // The mp4 CDN answers 429 when a Referer is sent, so direct files get
+            // none; HLS playlists are played with the embed player referer.
+            val linkReferer = if (src.type.equals("mp4", true)) null else referer
             callback(
                 newExtractorLink(
                     source = "PvrPlay",
@@ -393,7 +455,7 @@ object PvrPlaySources {
                     url = src.url,
                     type = linkType(src.type),
                 ) {
-                    this.referer = referer
+                    this.referer = linkReferer
                     this.quality = qualityOf(src.quality)
                 }
             )
