@@ -31,6 +31,11 @@ class PvrPlayProvider : MainAPI() {
         "genre/18?name=Drama" to "Drama",
     )
 
+    init {
+        // The source extractor routes cinemaos + subtitle calls through this host.
+        PvrPlaySources.siteHost = mainUrl
+    }
+
     private val UA =
         "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
 
@@ -252,26 +257,28 @@ class PvrPlayProvider : MainAPI() {
             PvrPlaySources.emit(sources, referer, callback, subtitleCallback)
         }
 
-        // 1) CineVerse HLS + subtitle tracks.
-        emit(
-            runCatching {
-                PvrPlaySources.cineverse(type, tmdbId, season, episode)
-            }.getOrDefault(emptyList())
-        )
-
-        // 2) MovieBoxV2 mp4 servers (multi audio, up to 4K).
+        // 1) MovieBoxV2 mp4 servers (site origin first, embed fallback; multi audio, up to 4K).
         emit(
             runCatching {
                 PvrPlaySources.moviebox(type, tmdbId, season, episode)
             }.getOrDefault(emptyList())
         )
 
-        // 3) HDVB multi audio HLS via the client-resolve loop (best effort).
+        // 2) HDVB multi audio HLS via the client-resolve loop (embed host, best effort).
         emit(
             runCatching {
                 PvrPlaySources.hdvb(type, tmdbId, season, episode, imdbId, null, null)
             }.getOrDefault(emptyList())
         )
+
+        // 3) CineVerse HLS as the last fallback (embed host only).
+        if (!found) {
+            emit(
+                runCatching {
+                    PvrPlaySources.cineverse(type, tmdbId, season, episode)
+                }.getOrDefault(emptyList())
+            )
+        }
 
         return found
     }

@@ -169,10 +169,15 @@ object PvrPlayCatalog {
 /**
  * Stream source extraction from the embed player backend (embed.reelsdownload.online).
  *
+ * Host routing: the site origin (provider.mainUrl) also serves /api/cinemaos-extract
+ * and /api/subs/vtt, so it is tried FIRST for MovieBox sources and subtitle URLs;
+ * the embed host is the fallback. /api/cineverse-extract and /api/client-resolve
+ * only exist on the embed host.
+ *
  * Verified endpoints (movie and series):
  *   GET  /api/cineverse-extract  -> {found, sources:[{url,type,quality,label,tracks[]}]}
  *       HLS server, carries subtitle tracks. Its playback token is signed for the
- *       site scraper IP, so it may remote-error; kept for parity with the site.
+ *       site scraper IP, so it may remote-error; kept as the last fallback.
  *   GET  /api/cinemaos-extract   -> newline separated JSON objects, one MovieBoxV2
  *       mp4 source per object (multi audio, up to 4K), last object {done:true}.
  *       The mp4 CDN answers 429 to requests carrying a Referer, so these links
@@ -183,11 +188,19 @@ object PvrPlayCatalog {
  *       {done:true}. Rate limited jobs answer a 1-byte "7" and are retried.
  *       The final m3u8 token is signed for the fetching client IP, so playback
  *       works from the same device. Multi audio HLS (Hindi, Bengali, Tamil,
- *       Telugu, Kannada, Malayalam, ...).
+ *       Telugu, Kannada, Malayalam, ...). Titles HDVB does not carry answer
+ *       "Video Not Found" on the player page job and yield no sources.
  */
 object PvrPlaySources {
     const val EMBED = "https://embed.reelsdownload.online"
     const val PLAYER_KEY = "k_bf0ab0853bce46e3d90b256b"
+
+    /**
+     * Site origin, set by the provider on init. It also serves
+     * /api/cinemaos-extract and /api/subs/vtt, so it is tried first for MovieBox
+     * sources and subtitles; the embed host stays the fallback.
+     */
+    var siteHost: String = ""
 
     const val UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
@@ -208,6 +221,12 @@ object PvrPlaySources {
         "User-Agent" to UA,
         "Accept" to "application/json",
         "Referer" to playerReferer(tmdbId),
+    )
+
+    private fun siteHeaders(): Map<String, String> = mapOf(
+        "User-Agent" to UA,
+        "Accept" to "application/json",
+        "Referer" to "$siteHost/",
     )
 
     private fun node(text: String): JsonNode? = try {
@@ -272,8 +291,8 @@ object PvrPlaySources {
                 val tUrl = t.path("url").asText("")
                 val abs = when {
                     tUrl.startsWith("http") -> tUrl
-                    // Subtitle endpoints can be relative to the embed host.
-                    tUrl.startsWith("/") -> "$EMBED$tUrl"
+                    // Subtitle endpoints are relative; the site origin serves /api/subs/vtt.
+                    tUrl.startsWith("/") -> if (siteHost.isNotBlank()) "$siteHost$tUrl" else "$EMBED$tUrl"
                     else -> return@mapNotNull null
                 }
                 val lang = t.path("lang").asText("").trim()
@@ -298,43 +317,56 @@ object PvrPlaySources {
         }
     }
 
-    /** CineVerse HLS server; carries the subtitle tracks. */
+    /** CineVerse HLS server; carries the subtitle tracks. Embed host only. */
     suspend fun cineverse(type: String, tmdbId: Int, season: Int?, episode: Int?): List<SrcItem> {
-        val text = try {
-            app.get(
-                "$EMBED/api/cineverse-extract?${query(type, tmdbId, season, episode)}",
-                headers = embedHeaders(tmdbId),
-            ).text
-        } catch (_: Exception) {
-            return emptyList()
+        val q = query(type, tmdbId, season, episode)
+        repeat(2) { attempt ->
+            if (attempt > 0) kotlinx.coroutines.delay(1_500)
+            val text = try {
+                app.get("$EMBED/api/cineverse-extract?$q", headers = embedHeaders(tmdbId)).text
+            } catch (_: Exception) {
+                return@repeat
+            }
+            val srcs = sourcesOf(node(text))
+            if (srcs.isNotEmpty()) return srcs
         }
-        return sourcesOf(node(text))
+        return emptyList()
     }
 
     /**
      * MovieBoxV2 mp4 servers (multi audio, up to 4K). The response is a stream of
      * JSON objects separated by newlines, each {source:{...}} plus a final
      * {done:true} marker, so every object is split out before parsing.
+     * The site origin serves the same endpoint and is tried first (it is the host
+     * the browser can always reach); the embed host is the fallback.
      */
     suspend fun moviebox(type: String, tmdbId: Int, season: Int?, episode: Int?): List<SrcItem> {
-        val text = try {
-            app.get(
-                "$EMBED/api/cinemaos-extract?${query(type, tmdbId, season, episode)}",
-                headers = embedHeaders(tmdbId),
-            ).text
-        } catch (_: Exception) {
-            return emptyList()
+        val q = query(type, tmdbId, season, episode)
+        val hosts = buildList {
+            if (siteHost.isNotBlank()) add(siteHost)
+            add(EMBED)
         }
-        if (!text.trimStart().startsWith("{")) return emptyList()
-        val out = mutableListOf<SrcItem>()
-        for (obj in splitJsonObjects(text)) {
-            val node = node(obj) ?: continue
-            val source = node.get("source")
-            if (source != null && source.isObject) {
-                srcFrom(source)?.let { out.add(it) }
+        for (host in hosts) {
+            val text = try {
+                app.get(
+                    "$host/api/cinemaos-extract?$q",
+                    headers = if (host == EMBED) embedHeaders(tmdbId) else siteHeaders(),
+                ).text
+            } catch (_: Exception) {
+                continue
             }
+            if (!text.trimStart().startsWith("{")) continue
+            val out = mutableListOf<SrcItem>()
+            for (obj in splitJsonObjects(text)) {
+                val node = node(obj) ?: continue
+                val source = node.get("source")
+                if (source != null && source.isObject) {
+                    srcFrom(source)?.let { out.add(it) }
+                }
+            }
+            if (out.isNotEmpty()) return out
         }
-        return out
+        return emptyList()
     }
 
     /**
