@@ -259,7 +259,8 @@ object PvrPlaySources {
 
     /**
      * MovieBoxV2 mp4 servers. The response is a stream of adjacent JSON objects,
-     * each {source:{...}} plus a final {done:true} marker.
+     * each {source:{...}} plus a final {done:true} marker. The objects are wrapped
+     * into a JSON array so one readTree call can parse the whole response.
      */
     suspend fun moviebox(type: String, tmdbId: Int, season: Int?, episode: Int?): List<SrcItem> {
         val text = try {
@@ -270,25 +271,18 @@ object PvrPlaySources {
         } catch (_: Exception) {
             return emptyList()
         }
+        if (!text.startsWith("{")) return emptyList()
+        val wrapped = if (text.contains("}{")) "[${
+            text.replace(Regex("\\}\\s*\\{"), "},{")
+        }]" else text
+        val node = node(wrapped) ?: return emptyList()
         val out = mutableListOf<SrcItem>()
-        val parser = try {
-            PvrPlayTmdb.mapper.factory.createParser(text)
-        } catch (_: Exception) {
-            return emptyList()
-        }
-        try {
-            while (parser.nextToken() != null) {
-                if (parser.currentToken() != com.fasterxml.jackson.core.JsonToken.START_OBJECT) continue
-                val obj = PvrPlayTmdb.mapper.readTree(parser) ?: continue
-                val source = obj.get("source")
-                if (source != null && !source.isNull()) {
-                    srcFrom(source)?.let { out.add(it) }
-                }
+        val entries = if (node.isArray) node else listOf(node)
+        for (obj in entries) {
+            val source = obj.get("source")
+            if (source != null && source.isObject) {
+                srcFrom(source)?.let { out.add(it) }
             }
-        } catch (_: Exception) {
-            // keep whatever was parsed before the failure
-        } finally {
-            runCatching { parser.close() }
         }
         return out
     }
