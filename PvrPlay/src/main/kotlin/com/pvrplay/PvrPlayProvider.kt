@@ -262,7 +262,18 @@ class PvrPlayProvider : MainAPI() {
             val description = ep.path("overview").asText("").trim().ifBlank { null }
             val still = ep.path("still_path").asText("")
                 .takeIf { it.isNotBlank() }?.let { "https://image.tmdb.org/t/p/w300$it" }
-            newEpisode(linkData("tv", tmdbId, season, number, imdbId, title, year)) {
+            // CRITICAL: newEpisode's first String parameter is named "url" in this
+            // Cloudstream API version, and its default fix=true runs the payload
+            // through fixUrl(), which prefixes mainUrl to every non-absolute string.
+            // That turned "tv|45140|1|1|..." into "https://host/tv|45140|1|1|..." -
+            // loadLinks then read type="https://…/tv", dropped season/episode and
+            // every extract call answered found:false, i.e. "no link found" on
+            // EVERY series episode (movies were unaffected: newMovieLoadResponse
+            // takes the payload as a plain data argument). The initializer runs
+            // AFTER that mangling, so re-pinning Episode.data here fixes it.
+            val payload = linkData("tv", tmdbId, season, number, imdbId, title, year)
+            newEpisode(payload) {
+                this.data = payload
                 this.season = season
                 this.episode = number
                 this.name = name
@@ -281,7 +292,12 @@ class PvrPlayProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val parts = data.split("|")
-        val type = parts.getOrNull(0) ?: return false
+        // v6-and-older episodes stored the payload through newEpisode's fixUrl, so
+        // old "continue watching" entries still arrive as "https://host/tv|45140|...".
+        // Strip the legacy host prefix from the type token so those keep playing.
+        val type = parts.getOrNull(0)
+            ?.let { if (it.startsWith("http")) it.substringAfterLast('/') else it }
+            ?: return false
         val tmdbId = parts.getOrNull(1)?.toIntOrNull() ?: return false
         if (tmdbId <= 0) return false
 
