@@ -110,7 +110,7 @@ class HDPlay4uProvider : MainAPI() {
         item?.get("vote_average")?.takeIf { !it.isNull && it.isNumber }
             ?.asDouble()?.let { Score.from10(String.format(java.util.Locale.US, "%.1f", it)) }
 
-    private fun loadMovie(
+    private suspend fun loadMovie(
         url: String,
         doc: Document,
         html: String,
@@ -141,7 +141,7 @@ class HDPlay4uProvider : MainAPI() {
         }
     }
 
-    private fun loadSeries(
+    private suspend fun loadSeries(
         url: String,
         doc: Document,
         html: String,
