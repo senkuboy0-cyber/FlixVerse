@@ -312,17 +312,21 @@ class PvrPlayProvider : MainAPI() {
 
         suspend fun emitList(sources: List<PvrPlaySources.SrcItem>) {
             for (src in sources) {
-                if (!seen.add(src.url)) continue
                 val resolved = if (src.type.equals("streamtape", true)) {
                     runCatching {
                         PvrPlaySources.resolveStreamtape(src, type, tmdbId, season, episode, ticket, referer)
                     }.getOrNull()
                 } else src
-                if (resolved != null && seen.add(resolved.url)) {
-                    found = true
-                    runCatching {
-                        PvrPlaySources.emit(resolved, referer, callback, subtitleCallback)
-                    }
+                if (resolved == null) continue
+                // Dedupe on the FINAL url only. Deduping the raw url first and then
+                // adding the resolved url again swallowed every non-streamtape
+                // source: resolved == src there, so the second seen.add hit the
+                // same key, returned false and NOTHING was emitted - every title
+                // (movies included) reported "no link found".
+                if (!seen.add(resolved.url)) continue
+                found = true
+                runCatching {
+                    PvrPlaySources.emit(resolved, referer, callback, subtitleCallback)
                 }
             }
         }
