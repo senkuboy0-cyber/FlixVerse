@@ -195,14 +195,14 @@
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/PvrPlay.cs3",
         "status": 1,
-        "version": 5,
+        "version": 6,
         "name": "PvrPlay",
         "internalName": "PvrPlay",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "PvrPlay movies and web series with multi audio servers (Hindi, Bengali, Tamil, Telugu, English and more), subtitles and TMDB artwork",
-        "fileSize": 76656,
+        "fileSize": 76655,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
         "language": "hi",
         "tvTypes": [
@@ -211,7 +211,7 @@
         ],
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/PvrPlay/icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-8783cbe3cd6059aa917877d9a7fc2abab49db97d7069c265f25c8b3b59b1168b"
+        "fileHash": "sha256-80f2bb2842afdde54a45daf97fb5e023d22c0d94acbb383f0fd6bfa95374d4de"
     },
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/StoryTv.cs3",
