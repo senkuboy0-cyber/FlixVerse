@@ -445,9 +445,9 @@ object PvrPlaySources {
             for (track in src.tracks) {
                 subtitleCallback(newSubtitleFile(track.label, track.url))
             }
-            // The mp4 CDN answers 429 when a Referer is sent, so direct files get
-            // none; HLS playlists are played with the embed player referer.
-            val linkReferer = if (src.type.equals("mp4", true)) null else referer
+            // The mp4 CDN answers 429 to any non-empty Referer, so direct files
+            // get an empty one; HLS playlists use the embed player referer.
+            val linkReferer = if (src.type.equals("mp4", true)) "" else referer
             callback(
                 newExtractorLink(
                     source = "PvrPlay",
