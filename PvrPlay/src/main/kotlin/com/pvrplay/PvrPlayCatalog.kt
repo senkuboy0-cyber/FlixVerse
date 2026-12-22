@@ -50,7 +50,7 @@ object PvrPlayCatalog {
     }
 
     /** Convert a TMDB item node to a cloudstream search result with the short site URL. */
-    fun itemToSearchResult(base: String, item: JsonNode, fallbackType: String?): SearchResponse? {
+    fun itemToSearchResult(provider: MainAPI, item: JsonNode, fallbackType: String?): SearchResponse? {
         val id = item.path("id").asInt(0)
         if (id <= 0) return null
 
@@ -66,19 +66,19 @@ object PvrPlayCatalog {
         val title = item.path("title").asText("").ifBlank { item.path("name").asText("") }.trim()
         if (title.isBlank()) return null
 
-        val href = if (isTv) "$base/tv/$id" else "$base/movie/$id"
+        val href = if (isTv) "${provider.mainUrl}/tv/$id" else "${provider.mainUrl}/movie/$id"
         val poster = item.path("poster_path").asText("")
             .takeIf { it.isNotBlank() }?.let { "$IMG_POSTER$it" }
         val year = (item.path("release_date").asText("")
             .ifBlank { item.path("first_air_date").asText("") }).take(4).toIntOrNull()
 
         return if (isTv) {
-            newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
+            provider.newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
                 this.posterUrl = poster
                 this.year = year
             }
         } else {
-            newMovieSearchResponse(title, href, TvType.Movie) {
+            provider.newMovieSearchResponse(title, href, TvType.Movie) {
                 this.posterUrl = poster
                 this.year = year
             }
@@ -91,7 +91,12 @@ object PvrPlayCatalog {
     }
 
     /** One TMDB endpoint, one list. */
-    private suspend fun single(base: String, path: String, page: Int, fallbackType: String): Pair<List<SearchResponse>, Boolean> {
+    private suspend fun single(
+        base: MainAPI,
+        path: String,
+        page: Int,
+        fallbackType: String?,
+    ): Pair<List<SearchResponse>, Boolean> {
         val node = tmdbList("$path?page=$page")
         val items = node?.path("results")?.mapNotNull { itemToSearchResult(base, it, fallbackType) }.orEmpty()
         return items to (items.isNotEmpty() && hasMore(node, page))
@@ -99,7 +104,7 @@ object PvrPlayCatalog {
 
     /** Two TMDB endpoints (movie + tv), one merged list. */
     private suspend fun merged(
-        base: String,
+        base: MainAPI,
         moviePath: String,
         tvPath: String,
         page: Int,
@@ -111,20 +116,20 @@ object PvrPlayCatalog {
         return items to (items.isNotEmpty() && (hasMore(movieNode, page) || hasMore(tvNode, page)))
     }
 
-    /** Main page entry: request.data is one of the mainPage data strings. */
-    suspend fun catalogPage(base: String, data: String, page: Int): Pair<List<SearchResponse>, Boolean> {
+    /** Main page entry: data is one of the mainPage data strings. */
+    suspend fun catalogPage(provider: MainAPI, data: String, page: Int): Pair<List<SearchResponse>, Boolean> {
         val clean = data.trim()
         return when {
-            clean == "movies" -> single(base, "/movie/now_playing", page, "movie")
-            clean == "tv-shows" -> single(base, "/tv/popular", page, "tv")
-            clean == "trending" -> single(base, "/trending/all/week", page, null)
+            clean == "movies" -> single(provider, "/movie/now_playing", page, "movie")
+            clean == "tv-shows" -> single(provider, "/tv/popular", page, "tv")
+            clean == "trending" -> single(provider, "/trending/all/week", page, null)
             clean.startsWith("platform/") -> {
-                val provider = clean.substringAfter("platform/").substringBefore('?').trim()
-                if (provider.toIntOrNull() == null) emptyList<SearchResponse>() to false
+                val providerId = clean.substringAfter("platform/").substringBefore('?').trim()
+                if (providerId.toIntOrNull() == null) emptyList<SearchResponse>() to false
                 else merged(
-                    base,
-                    "/discover/movie?with_watch_providers=$provider&watch_region=US&sort_by=popularity.desc",
-                    "/discover/tv?with_watch_providers=$provider&watch_region=US&sort_by=popularity.desc",
+                    provider,
+                    "/discover/movie?with_watch_providers=$providerId&watch_region=US&sort_by=popularity.desc",
+                    "/discover/tv?with_watch_providers=$providerId&watch_region=US&sort_by=popularity.desc",
                     page,
                 )
             }
@@ -132,7 +137,7 @@ object PvrPlayCatalog {
                 val genre = clean.substringAfter("genre/").substringBefore('?').trim()
                 if (genre.toIntOrNull() == null) emptyList<SearchResponse>() to false
                 else merged(
-                    base,
+                    provider,
                     "/discover/movie?with_genres=$genre&sort_by=popularity.desc",
                     "/discover/tv?with_genres=$genre&sort_by=popularity.desc",
                     page,
@@ -143,10 +148,10 @@ object PvrPlayCatalog {
     }
 
     /** Site search API (TMDB multi search on the site backend). */
-    suspend fun siteSearch(base: String, query: String, page: Int): Pair<List<SearchResponse>, Int> {
+    suspend fun siteSearch(provider: MainAPI, query: String, page: Int): Pair<List<SearchResponse>, Int> {
         val text = try {
             app.get(
-                "$base/api/search?q=${URLEncoder.encode(query, "UTF-8")}&page=$page",
+                "${provider.mainUrl}/api/search?q=${URLEncoder.encode(query, "UTF-8")}&page=$page",
                 headers = headers,
             ).text
         } catch (_: Exception) {
@@ -154,7 +159,7 @@ object PvrPlayCatalog {
         }
         val node = mapperNode(text)
         val items = node?.path("results")
-            ?.mapNotNull { itemToSearchResult(base, it, null) }
+            ?.mapNotNull { itemToSearchResult(provider, it, null) }
             .orEmpty()
         val totalPages = node?.path("total_pages")?.asInt(1) ?: 1
         return items to totalPages
@@ -243,7 +248,7 @@ object PvrPlaySources {
     suspend fun cineverse(type: String, tmdbId: Int, season: Int?, episode: Int?): List<SrcItem> {
         val text = try {
             app.get(
-                "$EMB/api/cineverse-extract?${query(type, tmdbId, season, episode)}",
+                "$EMBED/api/cineverse-extract?${query(type, tmdbId, season, episode)}",
                 headers = embedHeaders(tmdbId),
             ).text
         } catch (_: Exception) {
@@ -259,7 +264,7 @@ object PvrPlaySources {
     suspend fun moviebox(type: String, tmdbId: Int, season: Int?, episode: Int?): List<SrcItem> {
         val text = try {
             app.get(
-                "$EMB/api/cinemaos-extract?${query(type, tmdbId, season, episode)}",
+                "$EMBED/api/cinemaos-extract?${query(type, tmdbId, season, episode)}",
                 headers = embedHeaders(tmdbId),
             ).text
         } catch (_: Exception) {
@@ -276,7 +281,7 @@ object PvrPlaySources {
                 if (parser.currentToken() != com.fasterxml.jackson.core.JsonToken.START_OBJECT) continue
                 val obj = PvrPlayTmdb.mapper.readTree(parser) ?: continue
                 val source = obj.get("source")
-                if (source != null && !source.isNull) {
+                if (source != null && !source.isNull()) {
                     srcFrom(source)?.let { out.add(it) }
                 }
             }
@@ -309,7 +314,7 @@ object PvrPlaySources {
         }
 
         val collected = mutableListOf<SrcItem>()
-        var state: JsonNode? = null
+        var state: String? = null
         var results: List<Map<String, String>> = emptyList()
         val deadline = System.currentTimeMillis() + 25_000
 
@@ -320,7 +325,7 @@ object PvrPlaySources {
             )
             val respText = try {
                 app.post(
-                    "$EMB/api/client-resolve?$q",
+                    "$EMBED/api/client-resolve?$q",
                     headers = embedHeaders(tmdbId) + mapOf("Origin" to EMBED),
                     requestBody = bodyText.toRequestBody("application/json".toMediaType()),
                 ).text
@@ -334,7 +339,7 @@ object PvrPlaySources {
             val jobs = resp.path("fetch")
             if (resp.path("done").asBoolean(false) || !jobs.isArray || jobs.isEmpty()) return collected
 
-            state = resp.get("state")?.takeIf { !it.isNull }?.asText()
+            state = resp.get("state")?.takeIf { !it.isNull() }?.asText()
             results = jobs.mapNotNull { job ->
                 val jobUrl = job.path("url").asText("")
                 if (!jobUrl.startsWith("https://")) return@mapNotNull null
@@ -377,7 +382,7 @@ object PvrPlaySources {
         if (t.equals("mp4", true)) ExtractorLinkType.VIDEO else ExtractorLinkType.M3U8
 
     /** Emit one resolved source list as extractor links + subtitle files. */
-    fun emit(
+    suspend fun emit(
         sources: List<SrcItem>,
         referer: String,
         callback: (ExtractorLink) -> Unit,
