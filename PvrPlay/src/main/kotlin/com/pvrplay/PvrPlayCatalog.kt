@@ -3,9 +3,18 @@ package com.pvrplay
 import com.fasterxml.jackson.databind.JsonNode
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.net.URLEncoder
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
 
 /**
  * Main page catalogs for PvrPlay.
@@ -172,21 +181,28 @@ object PvrPlayCatalog {
  * Host routing: the site origin (provider.mainUrl) also serves /api/cinemaos-extract
  * and /api/subs/vtt, so it is tried FIRST for MovieBox sources and subtitle URLs;
  * the embed host is the fallback. /api/cineverse-extract and /api/client-resolve
- * only exist on the embed host.
+ * only exist on the embed host. Every request sends the Referer of the real player
+ * iframe the site embeds: /player/{id}[/season/episode]?key=$PLAYER_KEY&close=1.
  *
  * Verified endpoints (movie and series):
  *   GET  /api/cineverse-extract  -> {found, sources:[{url,type,quality,label,tracks[]}]}
  *       HLS server, carries subtitle tracks. Its playback token is signed for the
- *       site scraper IP, so it may remote-error; kept as the last fallback.
+ *       site scraper IP, so it may remote-error; emitted last but ALWAYS tried.
  *   GET  /api/cinemaos-extract   -> newline separated JSON objects, one MovieBoxV2
  *       mp4 source per object (multi audio, up to 4K), last object {done:true}.
  *       The mp4 CDN answers 429 to requests carrying a Referer, so these links
- *       are emitted without one.
+ *       are emitted without one. Every host is tried twice: the first request
+ *       can lose a server-side scrape race and answer with only {done:true}.
  *   POST /api/client-resolve     -> state loop; the server hands the client small
  *       fetch jobs (HDVB player page -> audio list -> per-audio playlists ->
  *       master m3u8), the client fetches them and posts the bodies back until
  *       {done:true}. Rate limited jobs answer a 1-byte "7" and are retried.
- *       The final m3u8 token is signed for the fetching client IP, so playback
+ *       The job hosts (slast430did.com, limtx454mso.com, ...) are third-party
+ *       CDNs with frequently broken certificates - slast430did.com has been
+ *       serving an EXPIRED cert since 2026-11-18, which failed the TLS handshake
+ *       of the normal client and killed every HDVB source - so job fetches run
+ *       through an unsafe-TLS client that accepts expired certificates. The
+ *       final m3u8 token is signed for the fetching client IP, so playback
  *       works from the same device. Multi audio HLS (Hindi, Bengali, Tamil,
  *       Telugu, Kannada, Malayalam, ...). Titles HDVB does not carry answer
  *       "Video Not Found" on the player page job and yield no sources.
@@ -214,13 +230,18 @@ object PvrPlaySources {
         val tracks: List<SubTrack> = emptyList(),
     )
 
-    /** Referer the embed APIs expect (same one the browser player sends). */
-    fun playerReferer(tmdbId: Int): String = "$EMBED/player/$tmdbId"
+    /**
+     * Referer the embed APIs expect: the exact player iframe URL the site embeds
+     * (tv: /player/{id}/{season}/{episode}?key=...&close=1, movie: /player/{id}?key=...&close=1).
+     */
+    fun playerReferer(tmdbId: Int, season: Int?, episode: Int?): String =
+        if (season != null && episode != null) "$EMBED/player/$tmdbId/$season/$episode?key=$PLAYER_KEY&close=1"
+        else "$EMBED/player/$tmdbId?key=$PLAYER_KEY&close=1"
 
-    fun embedHeaders(tmdbId: Int): Map<String, String> = mapOf(
+    fun embedHeaders(tmdbId: Int, season: Int?, episode: Int?): Map<String, String> = mapOf(
         "User-Agent" to UA,
         "Accept" to "application/json",
-        "Referer" to playerReferer(tmdbId),
+        "Referer" to playerReferer(tmdbId, season, episode),
     )
 
     private fun siteHeaders(): Map<String, String> = mapOf(
@@ -278,14 +299,16 @@ object PvrPlaySources {
         val scraper = s.path("scraperName").asText("").trim()
         val rawLabel = s.path("label").asText("").trim()
         val quality = s.path("quality").asText("").trim()
-        // Unique display name per source + quality so nothing collapses in the app.
+        // Unique display name per source. Quality is deliberately NOT written into
+        // the name: the app renders its own quality tag from ExtractorLink.quality,
+        // and writing it here too showed it twice.
         val base = when {
             scraper.isBlank() -> rawLabel
             rawLabel.isBlank() -> scraper
             rawLabel.startsWith(scraper) -> rawLabel
             else -> "$scraper $rawLabel"
         }.ifBlank { s.path("id").asText("").ifBlank { "Server" } }
-        val label = if (quality.isBlank()) base else "$base · $quality"
+        val label = base
         val tracks = s.path("tracks")
             .mapNotNull { t ->
                 val tUrl = t.path("url").asText("")
@@ -320,10 +343,10 @@ object PvrPlaySources {
     /** CineVerse HLS server; carries the subtitle tracks. Embed host only. */
     suspend fun cineverse(type: String, tmdbId: Int, season: Int?, episode: Int?): List<SrcItem> {
         val q = query(type, tmdbId, season, episode)
-        repeat(2) { attempt ->
-            if (attempt > 0) kotlinx.coroutines.delay(1_500)
+        repeat(3) { attempt ->
+            if (attempt > 0) kotlinx.coroutines.delay(2_000)
             val text = try {
-                app.get("$EMBED/api/cineverse-extract?$q", headers = embedHeaders(tmdbId)).text
+                app.get("$EMBED/api/cineverse-extract?$q", headers = embedHeaders(tmdbId, season, episode)).text
             } catch (_: Exception) {
                 return@repeat
             }
@@ -347,27 +370,70 @@ object PvrPlaySources {
             add(EMBED)
         }
         for (host in hosts) {
-            val text = try {
-                app.get(
-                    "$host/api/cinemaos-extract?$q",
-                    headers = if (host == EMBED) embedHeaders(tmdbId) else siteHeaders(),
-                ).text
-            } catch (_: Exception) {
-                continue
-            }
-            if (!text.trimStart().startsWith("{")) continue
-            val out = mutableListOf<SrcItem>()
-            for (obj in splitJsonObjects(text)) {
-                val node = node(obj) ?: continue
-                val source = node.get("source")
-                if (source != null && source.isObject) {
-                    srcFrom(source)?.let { out.add(it) }
+            repeat(2) { attempt ->
+                if (attempt > 0) kotlinx.coroutines.delay(1_000)
+                val text = try {
+                    app.get(
+                        "$host/api/cinemaos-extract?$q",
+                        headers = if (host == EMBED) embedHeaders(tmdbId, season, episode) else siteHeaders(),
+                    ).text
+                } catch (_: Exception) {
+                    return@repeat
                 }
+                if (!text.trimStart().startsWith("{")) return@repeat
+                val out = mutableListOf<SrcItem>()
+                for (obj in splitJsonObjects(text)) {
+                    val node = node(obj) ?: continue
+                    val source = node.get("source")
+                    if (source != null && source.isObject) {
+                        srcFrom(source)?.let { out.add(it) }
+                    }
+                }
+                if (out.isNotEmpty()) return out.distinctBy { it.url }
             }
-            if (out.isNotEmpty()) return out
         }
         return emptyList()
     }
+
+    /**
+     * OkHttp client that accepts broken/expired TLS certificates. The HDVB player
+     * host (slast430did.com) serves an expired certificate, which failed the
+     * handshake of the normal client and killed every HDVB source, so the
+     * client-resolve job fetches run through this client. It is only used for
+     * job URLs handed out by the embed backend.
+     */
+    private val unsafeClient: OkHttpClient by lazy {
+        val trustAll = object : X509TrustManager {
+            override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
+            override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
+            override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
+        }
+        val ssl = SSLContext.getInstance("TLS").apply {
+            init(null, arrayOf<TrustManager>(trustAll), SecureRandom())
+        }
+        app.newBuilder()
+            .sslSocketFactory(ssl.socketFactory, trustAll)
+            .hostnameVerifier { _, _ -> true }
+            .build()
+    }
+
+    /** Blocking GET/POST through [unsafeClient], wrapped for coroutines. */
+    private suspend fun unsafeFetch(url: String, headers: Map<String, String>, method: String): String? =
+        withContext(Dispatchers.IO) {
+            try {
+                val builder = Request.Builder().url(url).apply {
+                    headers.forEach { (k, v) -> header(k, v) }
+                }
+                val request = if (method.equals("POST", true)) {
+                    builder.post(ByteArray(0).toRequestBody(null)).build()
+                } else {
+                    builder.get().build()
+                }
+                unsafeClient.newCall(request).execute().use { it.body?.string() }
+            } catch (_: Exception) {
+                null
+            }
+        }
 
     /**
      * HDVB multi audio HLS via the client-resolve state loop (best effort).
@@ -402,7 +468,7 @@ object PvrPlaySources {
             val respText = try {
                 app.post(
                     "$EMBED/api/client-resolve?$q",
-                    headers = embedHeaders(tmdbId) + mapOf("Origin" to EMBED),
+                    headers = embedHeaders(tmdbId, season, episode) + mapOf("Origin" to EMBED),
                     requestBody = bodyText.toRequestBody("application/json".toMediaType()),
                 ).text
             } catch (_: Exception) {
@@ -430,20 +496,20 @@ object PvrPlaySources {
 
                 // The server rate limits job fetches with a 1-byte "7" body.
                 // Slow down between fetches and retry the throttled ones.
+                // The job hosts ship broken/expired certificates (see unsafeClient),
+                // so the fetches go through the unsafe-TLS client, not `app`.
                 var jobBody = ""
                 var attempts = 0
                 while (attempts < 3) {
                     kotlinx.coroutines.delay(1_000)
                     attempts++
-                    jobBody = try {
-                        if (job.path("method").asText("GET").equals("POST", true)) {
-                            app.post(jobUrl, headers = jobHeaders).text
-                        } else {
-                            app.get(jobUrl, headers = jobHeaders).text
-                        }
-                    } catch (_: Exception) {
-                        ""
-                    }
+                    val fetched = unsafeFetch(
+                        jobUrl,
+                        jobHeaders,
+                        job.path("method").asText("GET"),
+                    )
+                    if (fetched.isNullOrEmpty()) break
+                    jobBody = fetched
                     if (jobBody.trim() != "7") break
                     kotlinx.coroutines.delay(1_500)
                 }
