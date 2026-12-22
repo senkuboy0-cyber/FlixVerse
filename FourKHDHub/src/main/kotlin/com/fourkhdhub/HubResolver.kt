@@ -2,11 +2,16 @@ package com.fourkhdhub
 
 import android.util.Base64
 import com.lagradost.cloudstream3.app
+import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.getQualityFromName
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URI
 import java.net.URLDecoder
 
 /**
@@ -15,7 +20,9 @@ import java.net.URLDecoder
  * -> hubcloud.ist/drive/ID  (or hubdrive.bar/file/N which links to the same hubcloud drive)
  * -> gamerxyt.com/hubcloud.php -> server buttons.
  *
- * Kept: FSL / FSLv2 (signed R2, plays with no headers), Buzz, PixelServer (when alive), Watch Online (only if not a duplicate).
+ * Kept: FSL / FSLv2 (signed R2, plays with no headers), Buzz, PixelServer (when alive),
+ * MGT (transfer.it -> MEGA), Watch Online (only if not a duplicate),
+ * HubDrive Direct/Instant Download (Try Instant Start / Download Here -> signed R2).
  * Dropped: Server : 10Gbps (Google / googleusercontent, ExoPlayer can't play), Telegram.
  */
 object HubResolver {
@@ -24,6 +31,7 @@ object HubResolver {
     )
 
     private const val DEAD_PIXEL = "negn6f"
+    private const val MEGA_API = "https://g.api.mega.co.nz/cs"
 
     /** "PSYREN.S01E01...1080p...H.265..." -> "1080p H265" */
     fun label(fileName: String): String {
@@ -66,6 +74,36 @@ object HubResolver {
     private fun driveId(url: String): String =
         Regex("/(?:drive|file)/([A-Za-z0-9]+)").find(url)?.groupValues?.get(1) ?: url
 
+    /** scheme + host of a url, falls back to the input on parse errors */
+    private fun baseUrl(url: String): String = try {
+        val uri = URI(url)
+        "${uri.scheme}://${uri.host}"
+    } catch (_: Exception) {
+        url
+    }
+
+    /** Follows a redirect chain (max 7 hops) to the final url */
+    private suspend fun resolveFinalUrl(startUrl: String): String? {
+        var currentUrl = startUrl
+        repeat(7) {
+            val res = runCatching {
+                app.head(currentUrl, allowRedirects = false, timeout = 4000L)
+            }.getOrNull() ?: return null
+            val location = res.headers["Location"] ?: res.headers["location"]
+            if (location.isNullOrEmpty()) return currentUrl
+            currentUrl = location
+        }
+        return currentUrl
+    }
+
+    /** local utc offset in the site's format, e.g. "+6.00" / "-5.30" */
+    private fun tzHeader(): String {
+        val minutes = java.util.TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60000
+        val sign = if (minutes < 0) "-" else "+"
+        val abs = kotlin.math.abs(minutes)
+        return "$sign${abs / 60}." + "%02d".format(abs % 60)
+    }
+
     suspend fun resolve(
         link: String,
         label: String,
@@ -78,12 +116,14 @@ object HubResolver {
             link.contains("hubcloud") || link.contains("hubdrive") -> link
             else -> decodeGreen(link, mainUrl) ?: return
         }
-        
-        // HubDrive page only points to the same HubCloud drive
+
         if (target.contains("hubdrive")) {
-            val doc = app.get(target, headers = ua).document
-            target = doc.select("a[href*=hubcloud]").map { it.attr("href") }
-                .firstOrNull { it.contains("/drive/") } ?: return
+            // one fetch feeds both paths: the instant download id and the hubcloud link
+            val page = app.get(target, headers = ua)
+            val hubcloud = page.document.select("a[href*=hubcloud]").map { it.attr("href") }
+                .firstOrNull { it.contains("/drive/") }
+            runCatching { hubDriveInstant(page.url, page.document.selectFirst("#down-id")?.text()?.trim(), label, seenUrls, callback) }
+            target = hubcloud ?: return
         }
         if (!target.contains("hubcloud")) return
         if (!seenDrives.add(driveId(target))) return
@@ -128,6 +168,8 @@ object HubResolver {
                     text.contains("FSLv2", true) -> emit("FSLv2", label, href, null, seenUrls, callback)
                     text.contains("FSL", true) -> emit("FSL", label, href, null, seenUrls, callback)
                     text.contains("Buzz", true) -> buzz(href, label, seenUrls, callback)
+                    text.contains("MGT", true) || href.contains("transfer.it", true) ->
+                        mgt(href, label, seenUrls, callback)
                     // Pixel before "Download File": the button can be a pixeldrain link too
                     text.contains("Pixel", true) || href.contains("pixeldrain", true) ->
                         pixel(href, label, seenUrls, callback)
@@ -137,6 +179,38 @@ object HubResolver {
                 }
             }
         }
+    }
+
+    /**
+     * hubdrive.blog/file/N "Direct/Instant Download" button. The page POSTs the file id to
+     * ajax.php?ajax=direct-download and lands on /newdl, where "Try Instant Start" and
+     * "Download Here [size]" both point at data.gd - a signed R2 url that plays with no headers.
+     */
+    private suspend fun hubDriveInstant(
+        fileUrl: String,
+        downId: String?,
+        label: String,
+        seenUrls: MutableSet<String>,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        val id = downId?.takeIf { it.isNotBlank() }
+            ?: Regex("/file/([A-Za-z0-9]+)").find(fileUrl)?.groupValues?.get(1)
+            ?: return
+        val res = app.post(
+            "${baseUrl(fileUrl)}/ajax.php?ajax=direct-download",
+            headers = ua + mapOf(
+                "X-Requested-With" to "XMLHttpRequest",
+                "X-Tz" to tzHeader(),
+                "Referer" to fileUrl
+            ),
+            data = mapOf("id" to id)
+        )
+        val obj = runCatching { JSONObject(res.text) }.getOrNull() ?: return
+        if (obj.optString("code") != "200") return
+        val gd = obj.optJSONObject("data")?.optString("gd").orEmpty()
+        // gd can also be a Google Drive id (login-walled) - only direct http files are playable
+        if (!gd.startsWith("http") || gd.contains("googleusercontent") || gd.contains("drive.google")) return
+        emit("HubDrive", label, gd, null, seenUrls, callback)
     }
 
     /**
@@ -247,14 +321,135 @@ object HubResolver {
         )
     }
 
-    /** Buzz (fuckingfast.net/{slug}): page holds the signed ts.fuckingfast.net/d/... link (may be Cloudflare-blocked) */
+    // ─────────────────────────────────────────────────────────────
+    // Buzz  (fuckingfast.net/<id>, buzzheavier file family)
+    // ─────────────────────────────────────────────────────────────
+
+    private val BUZZ_FILE_ID = Regex("""([a-z0-9]{8,20})/?(?:\?[^/]*)?$""", RegexOption.IGNORE_CASE)
+    private val BUZZ_MEDIA = Regex("""\.(mkv|mp4|avi|webm|m4v|ts)(\?|$)""", RegexOption.IGNORE_CASE)
+
+    private fun buzzFileId(url: String): String {
+        return url.trimEnd('/').substringAfterLast('/')
+            .takeIf { it.matches(BUZZ_FILE_ID) }
+            ?: BUZZ_FILE_ID.find(url)?.groupValues?.get(1)
+            ?: url.trimEnd('/').substringAfterLast('/')
+    }
+
+    /**
+     * Cloudflare guards the file page, so the first request runs through CloudflareKiller.
+     * The page's htmx button carries the tokenized download url; the same url asked with
+     * HX-Request:true answers an HX-Redirect header holding the direct CDN link
+     * (ts.buzzheavier.com/d/...).
+     */
     private suspend fun buzz(href: String, label: String, seenUrls: MutableSet<String>, callback: (ExtractorLink) -> Unit) {
-        val res = app.get(href, headers = ua)
-        if (!res.isSuccessful) return
-        val body = res.text
-        val direct = Regex("https?://[a-z0-9.]*fuckingfast\\.[a-z]+/d/[^\"'\\s<>]+").find(body)?.value
-            ?: Regex("window\\.open\\([\"'](https?://[^\"']+)[\"']").find(body)?.groupValues?.get(1)
-            ?: return
-        emit("Buzz", label, direct.replace("&amp;", "&"), href, seenUrls, callback)
+        try {
+            val base = runCatching { baseUrl(resolveFinalUrl(href) ?: href) }
+                .getOrDefault("https://fuckingfast.net")
+
+            // pass Cloudflare on the file page
+            val cf = CloudflareKiller()
+            val page = runCatching {
+                app.get("$base/${buzzFileId(href)}", interceptor = cf, timeout = 60).text
+            }.getOrElse {
+                app.get("$base/${buzzFileId(href)}", timeout = 60).text
+            }
+
+            // the page's htmx button carries the tokenized download url
+            val hxGet = Regex("""<a[^>]*hx-get=["']([^"']*download[^"']*)["']""", RegexOption.IGNORE_CASE)
+                .find(page)?.groupValues?.get(1)
+                ?: run {
+                    // fallback: any href that looks like the download step
+                    Regex("""href=["']([^"']*/download[^"']*)["']""", RegexOption.IGNORE_CASE)
+                        .find(page)?.groupValues?.get(1)
+                } ?: return
+
+            val tokenLink = when {
+                hxGet.startsWith("http") -> hxGet
+                else -> "$base/${hxGet.trimStart('/')}"
+            }
+
+            // the htmx request answers with the direct link in a response header
+            val res = app.get(
+                tokenLink,
+                headers = mapOf(
+                    "HX-Request" to "true",
+                    "HX-Current-URL" to "$base/${buzzFileId(href)}",
+                    "Sec-Fetch-Dest" to "empty",
+                    "Sec-Fetch-Mode" to "cors",
+                    "Sec-Fetch-Site" to "same-origin",
+                    "Accept" to "*/*",
+                    "Referer" to "$base/${buzzFileId(href)}"
+                ),
+                allowRedirects = false,
+                timeout = 60
+            )
+
+            val direct = res.headers["HX-Redirect"]
+                ?: res.headers["hx-redirect"]
+                ?: res.headers["Location"]
+                ?: res.headers["location"]
+
+            if (direct != null && direct.startsWith("http")) {
+                emit("Buzz", label, direct, null, seenUrls, callback)
+                return
+            }
+
+            // some deployments answer with the link in the body instead
+            Regex("""https?://[^\s"'<>]+""").findAll(res.text)
+                .map { it.value }
+                .firstOrNull { it.contains("download", true) || BUZZ_MEDIA.containsMatchIn(it) }
+                ?.let { emit("Buzz", label, it, null, seenUrls, callback) }
+        } catch (_: Exception) {
+            // nothing emitted
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────
+    // MGT  (transfer.it/t/<id> - MEGA backed)
+    // ─────────────────────────────────────────────────────────────
+
+    /**
+     * transfer.it/t/<id> "Download [MGT Server]". The transfer's file list comes from the
+     * MEGA api (cs?x=<id>, command f); the file node handle then goes into
+     * cs/g?x=<id>&n=<node>&fn=... which 302s to a signed userstorage.mega.co.nz url -
+     * a plain file (no client side crypto) with range support, so ExoPlayer plays it.
+     */
+    private suspend fun mgt(href: String, label: String, seenUrls: MutableSet<String>, callback: (ExtractorLink) -> Unit) {
+        val xh = href.trimEnd('/').substringAfterLast('/').takeIf { it.isNotEmpty() } ?: return
+
+        val nodes = runCatching {
+            val res = app.post(
+                "$MEGA_API?x=$xh",
+                headers = mapOf("Content-Type" to "application/json"),
+                requestBody = """[{"a":"f","c":1,"r":1}]""".toRequestBody("application/json".toMediaType())
+            )
+            JSONArray(res.text).optJSONObject(0)?.optJSONArray("f")
+        }.getOrNull() ?: return
+
+        // t == 0 marks file nodes; the biggest file is the video
+        var bestH: String? = null
+        var bestS = -1L
+        for (i in 0 until nodes.length()) {
+            val n = nodes.optJSONObject(i) ?: continue
+            if (n.optInt("t", 1) != 0) continue
+            val h = n.optString("h")
+            if (h.isBlank()) continue
+            val s = n.optLong("s", 0L)
+            if (s > bestS) {
+                bestS = s
+                bestH = h
+            }
+        }
+        val node = bestH ?: return
+
+        val red = app.get(
+            "$MEGA_API/g?x=$xh&n=$node&fn=video.mkv",
+            headers = ua + mapOf("Referer" to "https://transfer.it/"),
+            allowRedirects = false
+        )
+        // no referer -> 302 back to the transfer page instead of the file
+        val direct = red.headers["Location"] ?: red.headers["location"] ?: return
+        if (!direct.startsWith("http") || direct.contains("transfer.it")) return
+        emit("MGT", label, direct, null, seenUrls, callback)
     }
 }
