@@ -3,6 +3,7 @@ package com.pvrplay
 import com.fasterxml.jackson.databind.JsonNode
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
+import okhttp3.Interceptor
 
 /**
  * PvrPlay provider (Next.js SSR site + TMDB ids).
@@ -73,11 +74,28 @@ class PvrPlayProvider : MainAPI() {
         return isTv to id
     }
 
-    /** Link payload passed to loadLinks. */
-    private fun linkData(type: String, tmdbId: Int, season: Int?, episode: Int?, imdbId: String?): String {
+    /**
+     * Link payload passed to loadLinks.
+     * tv:    tv|tmdbId|season|episode|imdb|title|year
+     * movie: movie|tmdbId|imdb|title|year
+     * title and year were added in v4 so HDVB can fall back to a name search when
+     * a title has no imdb id; older payloads without them still parse as null.
+     */
+    private fun linkData(
+        type: String,
+        tmdbId: Int,
+        season: Int?,
+        episode: Int?,
+        imdbId: String?,
+        title: String?,
+        year: Int?,
+    ): String {
         val imdb = imdbId?.takeIf { it.isNotBlank() } ?: "null"
-        return if (type == "tv") "tv|$tmdbId|${season ?: 1}|${episode ?: 1}|$imdb"
-        else "movie|$tmdbId|$imdb"
+        val safeTitle = title?.replace('|', ' ')?.takeIf { it.isNotBlank() } ?: "null"
+        return when (type) {
+            "tv" -> "tv|$tmdbId|${season ?: 1}|${episode ?: 1}|$imdb|$safeTitle|${year ?: 0}"
+            else -> "movie|$tmdbId|$imdb|$safeTitle|${year ?: 0}"
+        }
     }
 
     // ---------------- Details ----------------
@@ -145,7 +163,7 @@ class PvrPlayProvider : MainAPI() {
             title,
             url,
             TvType.Movie,
-            linkData("movie", tmdbId, null, null, imdbId),
+            linkData("movie", tmdbId, null, null, imdbId, title, year),
         ) {
             this.posterUrl = posterOf(detail)
             this.backgroundPosterUrl = backdrop
@@ -172,7 +190,7 @@ class PvrPlayProvider : MainAPI() {
         val seasonsCount = detail.path("number_of_seasons").asInt(1).coerceIn(1, 100)
 
         val episodes = List(seasonsCount) { it + 1 }.amap { season ->
-            seasonEpisodes(tmdbId, season, imdbId)
+            seasonEpisodes(tmdbId, season, imdbId, title, year)
         }.flatten()
             .sortedWith(compareBy({ it.season }, { it.episode }))
             .distinctBy { listOf(it.season, it.episode) }
@@ -199,7 +217,13 @@ class PvrPlayProvider : MainAPI() {
      * Episodes of one season: title, description and still image per episode.
      * Site API first, direct TMDB API as fallback.
      */
-    private suspend fun seasonEpisodes(tmdbId: Int, season: Int, imdbId: String?): List<Episode> {
+    private suspend fun seasonEpisodes(
+        tmdbId: Int,
+        season: Int,
+        imdbId: String?,
+        title: String?,
+        year: Int?,
+    ): List<Episode> {
         val eps = try {
             node(
                 app.get(
@@ -220,7 +244,7 @@ class PvrPlayProvider : MainAPI() {
             val description = ep.path("overview").asText("").trim().ifBlank { null }
             val still = ep.path("still_path").asText("")
                 .takeIf { it.isNotBlank() }?.let { "https://image.tmdb.org/t/p/w300$it" }
-            newEpisode(linkData("tv", tmdbId, season, number, imdbId)) {
+            newEpisode(linkData("tv", tmdbId, season, number, imdbId, title, year)) {
                 this.season = season
                 this.episode = number
                 this.name = name
@@ -243,13 +267,20 @@ class PvrPlayProvider : MainAPI() {
         val tmdbId = parts.getOrNull(1)?.toIntOrNull() ?: return false
         if (tmdbId <= 0) return false
 
+        val tv = type == "tv"
         val season = parts.getOrNull(2)?.toIntOrNull()
         val episode = parts.getOrNull(3)?.toIntOrNull()
-        val imdbId = parts.getOrNull(if (type == "tv") 4 else 2)?.takeIf {
+        // tv: tv|tmdbId|season|episode|imdb|title|year  movie: movie|tmdbId|imdb|title|year
+        // Older payloads without title/year still load (they simply parse as null).
+        val imdbId = parts.getOrNull(if (tv) 4 else 2)?.takeIf {
             it.isNotBlank() && it != "null"
         }
+        val title = parts.getOrNull(if (tv) 5 else 3)?.takeIf {
+            it.isNotBlank() && it != "null"
+        }
+        val year = parts.getOrNull(if (tv) 6 else 4)?.toIntOrNull()?.takeIf { it > 0 }
 
-        val referer = PvrPlaySources.playerReferer(tmdbId)
+        val referer = PvrPlaySources.playerReferer(tmdbId, season, episode)
         var found = false
 
         suspend fun emit(sources: List<PvrPlaySources.SrcItem>) {
@@ -267,19 +298,34 @@ class PvrPlayProvider : MainAPI() {
         // 2) HDVB multi audio HLS via the client-resolve loop (embed host, best effort).
         emit(
             runCatching {
-                PvrPlaySources.hdvb(type, tmdbId, season, episode, imdbId, null, null)
+                PvrPlaySources.hdvb(type, tmdbId, season, episode, imdbId, title, year)
             }.getOrDefault(emptyList())
         )
 
-        // 3) CineVerse HLS as the last fallback (embed host only).
-        if (!found) {
-            emit(
-                runCatching {
-                    PvrPlaySources.cineverse(type, tmdbId, season, episode)
-                }.getOrDefault(emptyList())
-            )
-        }
+        // 3) CineVerse HLS (embed host only). ALWAYS tried: the v3 "only if nothing
+        //    found" guard was a regression - MovieBox resolving on most titles kept
+        //    CineVerse from ever running, so its links disappeared from the app.
+        emit(
+            runCatching {
+                PvrPlaySources.cineverse(type, tmdbId, season, episode)
+            }.getOrDefault(emptyList())
+        )
 
         return found
+    }
+
+    /**
+     * The MovieBox mp4 CDN (hakunaymatata.com) answers direct files with an
+     * unquoted Content-Disposition filename; some titles make the player abort
+     * with ERR_RESPONSE_HEADERS_MULTIPLE_CONTENT_DISPOSITION. Same workaround
+     * as the other providers in this repo: drop the header for mp4 links.
+     */
+    override fun getVideoInterceptor(extractorLink: ExtractorLink): Interceptor? {
+        if (extractorLink.type != ExtractorLinkType.VIDEO ||
+            !extractorLink.url.contains("hakunaymatata.com")
+        ) return null
+        return Interceptor { chain ->
+            chain.proceed(chain.request()).newBuilder().removeHeader("Content-Disposition").build()
+        }
     }
 }
