@@ -313,8 +313,11 @@ object Resolver4K {
         callback: (ExtractorLink) -> Unit
     ) {
         if (!seenUrls.add(url)) return
+        // pixel quality stays out of the display name - Cloudstream renders it
+        // itself from the quality field, like every other source of this repo
+        val display = Regex("""\d{3,4}[pP]\s*""").replace(label, "").trim().ifBlank { "Video" }
         callback(
-            newExtractorLink(server, "$server · $label", url, ExtractorLinkType.VIDEO) {
+            newExtractorLink(server, "$server · $display", url, ExtractorLinkType.VIDEO) {
                 this.quality = getQualityFromName(label)
                 if (referer != null) this.referer = referer
             }
