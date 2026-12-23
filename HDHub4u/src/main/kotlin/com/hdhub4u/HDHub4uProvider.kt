@@ -44,7 +44,8 @@ class HDHub4uProvider : MainAPI() {
         private val TARGET_HOST = Regex(
             """(?i)(hubcloud\.|hubdrive\.|hubcdn\.|greenmotors\.|hblinks\.lol|gofile\.io""" +
                 """|vidaraa\.cc|ogbnequ\.store|hdplay4u\.tv|playdrive\.vip|play4u\.org""" +
-                """|hdstream4u\.com|hubstream\.art|upns\.live|streamtape)"""
+                """|hdstream4u\.com|hubstream\.art|upns\.live|streamtape|multicloudlinks\.""" +
+                """|4khdhub\.)"""
         )
 
         /** watch-online platforms that serve __PA_PLAY__ / __PA_SERIES__ metadata. */
@@ -241,7 +242,21 @@ class HDHub4uProvider : MainAPI() {
             val hostLen = Regex("""https?://[^/]+""").find(href)?.value?.length ?: 0
             if (href.length <= hostLen + 1) return@mapNotNull null
             label to href
-        }.distinctBy { it.second }
+        }.distinctBy { it.second }.toMutableList()
+
+        // old movie pages put the download buttons on plain anchors, not h3/h4/h5
+        // headings (e.g. "Indishare.me" / "ClickNupload" greenmotors links);
+        // merge them in - the dedupe by href keeps new pages unchanged
+        doc.select("a[href]").mapNotNull { a ->
+            val href = fixUrlNull(a.attr("href")) ?: return@mapNotNull null
+            val label = a.text().trim()
+            if (label.isBlank() || !TARGET_HOST.containsMatchIn(href)) return@mapNotNull null
+            val hostLen = Regex("""https?://[^/]+""").find(href)?.value?.length ?: 0
+            if (href.length <= hostLen + 1) return@mapNotNull null
+            label to href
+        }.distinctBy { it.second }.forEach { candidate ->
+            if (buttons.none { it.second == candidate.second }) buttons.add(candidate)
+        }
 
         val isSeries = url.contains("all-episodes") || url.contains("full-series") ||
             buttons.any {
@@ -316,18 +331,19 @@ class HDHub4uProvider : MainAPI() {
         //   to the SAME episode and is merged into it
         // season pack rows ("480p Pack [1.7GB]") before the first episode carry
         // no episode and no watch link -> dropped
-        val rows = LinkedHashMap<Int, MutableList<Pair<String, String>>>()
-        var currentEp: Int? = null
-        // episode rows can be h3 (Signal), h4 (Friends / Game of Thrones) or h5
-        doc.select("h3, h4, h5").forEach { h ->
+        val rowList = doc.select("h3, h4, h5").mapNotNull { h ->
             val links = h.select("a[href]").mapNotNull { a ->
                 val href = fixUrlNull(a.attr("href")) ?: return@mapNotNull null
                 val label = a.text().trim()
                 if (label.isBlank() || !TARGET_HOST.containsMatchIn(href)) return@mapNotNull null
                 label to href
             }
-            if (links.isEmpty()) return@forEach
-            val rowText = h.text()
+            if (links.isEmpty()) null else h.text() to links
+        }
+
+        val rows = LinkedHashMap<Int, MutableList<Pair<String, String>>>()
+        var currentEp: Int? = null
+        rowList.forEach { (rowText, links) ->
             val epFromText = EPISODE_TEXT.find(rowText)?.groupValues?.get(1)?.toIntOrNull()
                 ?: E_ROW_TEXT.find(rowText)?.groupValues?.get(1)?.toIntOrNull()
             // /ep-01 watch urls carry no trailing slash
@@ -352,12 +368,40 @@ class HDHub4uProvider : MainAPI() {
                 rows.getOrPut(ep) { mutableListOf() }.add(label to href)
             }
         }
+        // unnumbered episode rows (e.g. "720p – Drive | Instant | WATCH" with a
+        // plain hdstream4u file link): a row carrying an episode-level watch
+        // link starts the next episode, the rows after it merge into it. The
+        // series-level "WATCH ONLiNE" url (no /ep-N/) never starts an episode.
+        if (rows.isEmpty()) {
+            var auto = 0
+            rowList.forEach { (rowText, links) ->
+                val hasEpWatch = links.any { (_, href) ->
+                    (WATCH_HOST.containsMatchIn(href) || WATCH2_HOST.containsMatchIn(href)) &&
+                        (Regex("""/ep-\d+""").containsMatchIn(href) || !PA_HOST.containsMatchIn(href))
+                }
+                if (hasEpWatch) {
+                    auto += 1
+                    rows.getOrPut(auto) { mutableListOf() }.addAll(links)
+                } else if (auto > 0) {
+                    rows[auto]!!.addAll(links)
+                }
+            }
+        }
 
         // watch-online metadata: one fetch gives the whole season (PA_SERIES)
         val firstWatch = rows.values.flatten().firstOrNull { PA_HOST.containsMatchIn(it.second) }?.second
             ?: buttons.firstOrNull { PA_HOST.containsMatchIn(it.second) }?.second
         val series = firstWatch?.let { fetchSeries(it) }
         val play = firstWatch?.let { fetchPlay(it) }
+
+        // 4khdhub series button ("AVC | HEVC | AV1" / "4K | SDR | HDR | DV | HEVC"):
+        // its page lists every episode's download items - each episode gets its
+        // own links so playing episode N only resolves N's files
+        val fourkUrl = buttons.firstOrNull { Regex("""(?i)4khdhub\.""").containsMatchIn(it.second) }?.second
+        val fourkEps = fourkUrl?.let { fourkEpisodeLinks(it) }
+        fourkEps?.forEach { (ep, links) ->
+            rows.getOrPut(ep) { mutableListOf() }.addAll(links.map { "4K" to it })
+        }
 
         val season = Regex("""\(Season\s*(\d+)\)""", RegexOption.IGNORE_CASE).find(siteTitle)?.groupValues?.get(1)?.toIntOrNull()
             ?: firstWatch?.let { Regex("""/s-(\d+)""").find(it)?.groupValues?.get(1)?.toIntOrNull() }
@@ -366,6 +410,27 @@ class HDHub4uProvider : MainAPI() {
             ?: 1
         val paSeason = series?.seasons?.get(season.toString())
         val paEpisodes = paSeason?.episodes
+
+        // still no episode rows: pack-based series ("Single Episode x264 Links"
+        // with "480p EP – PACK" buttons) - the pack pages hold every episode's
+        // file, the PA series page gives the episode list + per-episode watch
+        // urls (hdplay4u.tv/series/<imdb>/s-01/ep-NN)
+        if (rows.isEmpty()) {
+            val packLinks = buttons.filter { it.second.contains("/packs/", true) }
+                .map { it.second }.distinct()
+            val packFiles = packLinks.amap { pack -> packEpisodeFiles(pack) }
+                .flatten()
+                .groupBy({ it.first }, { it.second })
+                .mapValues { (_, v) -> v.distinct() }
+            val watchBase = firstWatch?.trimEnd('/')
+            val paNumbers = paEpisodes?.keys?.mapNotNull { it.toIntOrNull() }.orEmpty()
+            (packFiles.keys + paNumbers).distinct().sorted().forEach { ep ->
+                val links = mutableListOf<Pair<String, String>>()
+                packFiles[ep]?.forEach { fileUrl -> links.add("Episode $ep" to fileUrl) }
+                watchBase?.let { links.add("Watch Online" to "$it/ep-" + "%02d".format(ep)) }
+                if (links.isNotEmpty()) rows.getOrPut(ep) { mutableListOf() }.addAll(links)
+            }
+        }
 
         // TMDB episode metadata (title / description / air date / still) for
         // this exact season; the season number comes from the site title
@@ -392,20 +457,15 @@ class HDHub4uProvider : MainAPI() {
                     if (watch.isNotEmpty()) add(HubFile("Watch Online", watch))
                     if (watch2.isNotEmpty()) add(HubFile("Watch 2", watch2))
                 }
-                val description = buildString {
-                    tmeta?.airDate?.takeIf { it.isNotBlank() }?.let { append("Aired $it") }
-                    (tmeta?.overview ?: meta?.overview)?.takeIf { it.isNotBlank() }?.let {
-                        if (isNotEmpty()) append("\n\n")
-                        append(it)
-                    }
-                }
                 newEpisode(files.toJson()) {
                     this.season = season
                     this.episode = ep
                     this.name = tmeta?.name?.takeIf { it.isNotBlank() }
                         ?: meta?.title?.takeIf { it.isNotBlank() }
                         ?: "Episode $ep"
-                    this.description = description.ifBlank { null }
+                    this.description = (tmeta?.overview ?: meta?.overview)?.takeIf { it.isNotBlank() }
+                    // air date goes to Cloudstream's own episode date field
+                    tmeta?.airDate?.takeIf { it.isNotBlank() }?.let { d -> this.addDate(d, "yyyy-MM-dd") }
                     this.posterUrl = tmeta?.stillPath?.takeIf { it.isNotBlank() }?.let { "https://image.tmdb.org/t/p/w500$it" }
                         ?: meta?.still
                 }
@@ -439,6 +499,47 @@ class HDHub4uProvider : MainAPI() {
         val html = app.get(watchUrl, headers = headers).text
         Seal.extractJson(html, "window.__PA_SERIES__")?.let { mapper.treeToValue(it, PaSeries::class.java) }
     }.getOrNull()
+
+    /**
+     * 4khdhub series page -> episode number -> that episode's download links
+     * (hubcloud / hubdrive / greenmotors urls of every quality row).
+     */
+    private suspend fun fourkEpisodeLinks(fourkUrl: String): Map<Int, List<String>> = runCatching {
+        val doc = app.get(fourkUrl, headers = HubResolver.ua).document
+        val out = HashMap<Int, MutableList<String>>()
+        doc.select("#episodes .season-item.episode-item").forEach { group ->
+            group.select(".episode-download-item").forEach { item ->
+                val fileName = item.selectFirst(".episode-file-title")?.text()?.trim().orEmpty()
+                // the filename season is unreliable, the badge wins
+                val ep = item.selectFirst(".badge-psa")?.text()
+                    ?.let { Regex("(\\d+)").find(it)?.value?.toIntOrNull() }
+                    ?: Regex("E(\\d+)", RegexOption.IGNORE_CASE).find(fileName)?.groupValues?.get(1)?.toIntOrNull()
+                    ?: return@forEach
+                val links = item.select(".episode-links a[href]").map { it.attr("href") }
+                    .filter { it.startsWith("http") && TARGET_HOST.containsMatchIn(it) }.distinct()
+                if (links.isNotEmpty()) out.getOrPut(ep) { mutableListOf() }.addAll(links)
+            }
+        }
+        out
+    }.getOrDefault(emptyMap())
+
+    /**
+     * hubdrive.blog/packs/<id> page -> (episode number, /file/<id>) pairs. The
+     * pack page lists every episode file; the episode number comes from the
+     * SxxEyy part of the file title.
+     */
+    private suspend fun packEpisodeFiles(packUrl: String): List<Pair<Int, String>> = runCatching {
+        val doc = app.get(packUrl, headers = HubResolver.ua).document
+        val base = Regex("""https?://[^/]+""").find(packUrl)?.value ?: packUrl
+        doc.select("div.pack-clean-file").mapNotNull { div ->
+            val onclick = div.attr("onclick")
+            val id = Regex("""/file/(\d+)""").find(onclick)?.groupValues?.get(1) ?: return@mapNotNull null
+            val title = div.selectFirst(".pack-clean-title")?.text()?.trim().orEmpty()
+            val ep = Regex("""S\d+E(\d+)""", RegexOption.IGNORE_CASE).find(title)
+                ?.groupValues?.get(1)?.toIntOrNull() ?: return@mapNotNull null
+            ep to "$base/file/$id"
+        }
+    }.getOrDefault(emptyList())
 
     // ---------------- Links ----------------
 

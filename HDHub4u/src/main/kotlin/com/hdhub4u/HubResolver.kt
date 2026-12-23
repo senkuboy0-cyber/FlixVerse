@@ -47,7 +47,8 @@ object HubResolver {
     /** stream players (iframes): resolve before the download hosts */
     private val WATCH_HOST = Regex(
         """(?i)(hdplay4u\.tv|playdrive\.vip|play4u\.org|hdstream4u\.com|hubstream\.art""" +
-            """|upns\.live|turboembed\.com|vidaraa\.cc|ogbnequ\.store|streamtape)"""
+            """|upns\.live|turboembed\.com|vidaraa\.cc|ogbnequ\.store|streamtape""" +
+            """|multicloudlinks\..*/watch/)"""
     )
 
     private fun b64(s: String): String {
@@ -91,8 +92,11 @@ object HubResolver {
         return doc.select("a[href]").mapNotNull { a ->
             val href = a.attr("abs:href").ifBlank { a.attr("href") }
             if (!href.startsWith("http")) return@mapNotNull null
-            // the archive page only links the known target families
-            val ok = Regex("""(?i)(hubcloud\.|hubdrive\.|hubcdn\.)""").containsMatchIn(href)
+            // the archive page links the known target families, including the
+            // mirror platform pages (multicloudlinks view / gdbazar / filepress)
+            val ok = Regex(
+                """(?i)(hubcloud\.|hubdrive\.|hubcdn\.|multicloudlinks\.|gdbazar\.|filepress\.|filebee\.)"""
+            ).containsMatchIn(href)
             if (ok) href else null
         }.distinct()
     }
