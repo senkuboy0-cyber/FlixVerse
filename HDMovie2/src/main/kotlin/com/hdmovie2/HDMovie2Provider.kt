@@ -1,6 +1,10 @@
 package com.hdmovie2
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 import com.fasterxml.jackson.annotation.JsonProperty
+import com.fasterxml.jackson.databind.DeserializationFeature
+import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
+import com.fasterxml.jackson.module.kotlin.readValue
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.amap
 import com.lagradost.cloudstream3.utils.AppUtils.parseJson
@@ -8,11 +12,12 @@ import com.lagradost.cloudstream3.utils.AppUtils.toJson
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.loadExtractor
 import org.jsoup.nodes.Element
+import java.net.URLEncoder
 
 /**
- * One playable server button on a detail page.
- * data-source-embed holds an HTML-escaped iframe; the server label can carry
- * an EP number for series pages ("Ultra Stream V3 EP01").
+ * One playable server button of a detail page. data-source-embed holds an
+ * HTML-escaped iframe; the server label can carry an EP number on series
+ * pages ("Ultra Stream V3 EP01").
  */
 data class HdmSource(
     val server: String = "",
@@ -42,11 +47,64 @@ class HDMovie2Provider : MainAPI() {
             "User-Agent" to "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
         )
 
-        /** (year) / Season N / quality words are stripped only for the TMDB query */
-        private val TITLE_JUNK = Regex(
-            """\(.*?\)|\[.*?]|\b(?:19|20)\d{2}\b|Season\s*\d+|Complete|Hindi|Dubbed|Dual\s*Audio|CAM|HDTC|WEB[- ]?(?:DL|Rip|HD)?|AMZN|NF|Netflix|JioHostar|JioCinema|Hotstar|Prime(?:\s*Video)?|ZEE5|SonyLIV|MXPlayer|Voot|Leaked|Uncut|HDRip|BluRay|Tamil|Telugu|Malayalam|Kannada|Bengali|English|Korean|Chinese|Japanese|4K|1080p|720p|480p|HD""",
-            RegexOption.IGNORE_CASE
-        )
+        private val mapper = jacksonObjectMapper().apply {
+            configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
+        }
+
+        /**
+         * Poster-corner badge for mainpage and search cards, taken from the
+         * raw title text the site itself writes ("...(2026) Hindi Dubbed
+         * HDTC V4" -> HdCam). The span.quality element on the site only holds
+         * a category label ("Hindi Dubbed"), never the real quality.
+         */
+        fun badge(title: String): SearchQuality? = when {
+            Regex("""(?i)HDTC|HDCAM|CAMRIP|HDTS|CAMHD|HQ-HDTC|\bCAM\b""").containsMatchIn(title) -> SearchQuality.HdCam
+            Regex("""(?i)\b4K\b|2160p|\bUHD\b""").containsMatchIn(title) -> SearchQuality.FourK
+            Regex("""(?i)BLU-?RAY|BRRIP""").containsMatchIn(title) -> SearchQuality.BlueRay
+            Regex("""(?i)WEB[- ]?DL|WEBRIP""").containsMatchIn(title) -> SearchQuality.WebRip
+            Regex("""(?i)\bHDR\b""").containsMatchIn(title) -> SearchQuality.HDR
+            Regex("""(?i)\bHD\b|HDRIP""").containsMatchIn(title) -> SearchQuality.HD
+            else -> null
+        }
+
+        /**
+         * Clean display title: "O M Operation Mole (2026) Hindi Dubbed
+         * Netflix" -> "O M Operation Mole (2026)". Everything after the
+         * first (...) group is cut; titles with no bracket keep their head
+         * up to the first quality/source marker.
+         */
+        fun displayTitle(rawTitle: String): String {
+            val t = rawTitle.trim()
+            // "(Year)" or "(Season N)" bracket: keep the name + the bracket
+            val m = Regex("""^(.*?\((?:\d{4}|Season\s*[^)]+)\))""", RegexOption.IGNORE_CASE).find(t)
+            if (m != null) return m.groupValues[1].trim()
+            // no bracket: cut at the first quality / source marker instead
+            var cut = t
+            for (marker in listOf(
+                "HDTC", "HDCam", "CAMRip", "HDTS", "CAMHD", "WEB-DL", "WEBRip", "HDRip",
+                "BluRay", "BRRip", "2160p", "1080p", "720p", "480p", "Hindi Dubbed",
+                "Hindi Season", "Hindi Seaosn", "English HD", "Hindi HD", "Complete",
+                "Netflix", "AMZN", "JioCinema", "JioHotstar", "JioHostar", "SonyLIV",
+                "Prime Video", "Leaked", "Uncut", "Raw"
+            )) {
+                val i = Regex(Regex.escape(marker), RegexOption.IGNORE_CASE).find(cut)
+                if (i != null && i.range.first >= 2) cut = cut.substring(0, i.range.first)
+            }
+            return cut.trim(' ', '.', ':', '-', '–', '—')
+                .ifBlank { t }
+        }
+
+        /**
+         * (Year) from the raw title, used for the search card year field.
+         */
+        fun yearOf(rawTitle: String): Int? =
+            Regex("""\((\d{4})\)""").find(rawTitle)?.groupValues?.get(1)?.toIntOrNull()
+
+        /** image.tmdb.org posters look soft in the details view; use original. */
+        fun upscalePoster(url: String?): String? =
+            url?.takeIf { it.contains("image.tmdb.org") }
+                ?.replace("/w342/", "/original/")?.replace("/w500/", "/original/")
+                ?: url
     }
 
     // ---------------- Home ----------------
@@ -65,7 +123,8 @@ class HDMovie2Provider : MainAPI() {
     // ---------------- Search ----------------
 
     override suspend fun search(query: String, page: Int): SearchResponseList {
-        val q = java.net.URLEncoder.encode(query, "UTF-8")
+        if (query.isBlank()) return newSearchResponseList(emptyList(), false)
+        val q = URLEncoder.encode(query, "UTF-8")
         val url = if (page <= 1) "$mainUrl/?s=$q&post_type=movie"
         else "$mainUrl/page/$page/?s=$q&post_type=movie"
         val doc = app.get(url, headers = ua).document
@@ -76,72 +135,73 @@ class HDMovie2Provider : MainAPI() {
         return newSearchResponseList(items, hasMore)
     }
 
-    /** grid card: .poster a > img + span.quality badge, title in .data h3 a */
+    /** grid card: .poster a > img, raw title in .data h3 (same text as img alt). */
     private fun Element.toSearch(): SearchResponse? {
         val href = selectFirst(".poster a")?.attr("href")
             ?: selectFirst("a")?.attr("href") ?: return null
         if (!href.startsWith("http")) return null
         val img = selectFirst(".poster img") ?: selectFirst("img")
-        val title = selectFirst(".data h3")?.text()?.trim()
+        val rawTitle = selectFirst(".data h3")?.text()?.trim()
             ?: img?.attr("alt")?.trim() ?: return null
-        val year = Regex("\\((\\d{4})\\)").find(title)?.groupValues?.get(1)?.toIntOrNull()
-            ?: selectFirst(".data .year")?.text()?.trim()?.toIntOrNull()
-        val badge = selectFirst("span.quality")?.text()?.trim()
-        return if (title.contains("Season", true) || title.contains("WebSeries", true) ||
-            badge.equals("Hindi WebSeries", true)) {
-            newTvSeriesSearchResponse(cleanTitle(title), href, TvType.TvSeries) {
-                this.posterUrl = img?.attr("src")
-                this.year = year
-                this.quality = badge?.let { searchQuality(it) }
-            }
-        } else {
-            newMovieSearchResponse(cleanTitle(title), href, TvType.Movie) {
-                this.posterUrl = img?.attr("src")
-                this.year = year
-                this.quality = badge?.let { searchQuality(it) }
-            }
-        }
+        return buildSearch(rawTitle, href, img?.attr("src")?.ifBlank { null })
     }
 
-    /** span.quality badge -> SearchQuality (genre markers map to null) */
-    private fun searchQuality(badge: String?): SearchQuality? = when (badge?.trim()?.lowercase()) {
-        "4k", "uhd" -> SearchQuality.Q_2160
-        "1080p", "fhd", "hd" -> SearchQuality.Hd
-        "720p" -> SearchQuality.Hd
-        "480p", "sd", "camhd", "hdtc", "cam" -> SearchQuality.Sd
-        else -> null
-    }
-
-    /** search result card: .image img, h3.title a, span.year meta */
+    /** search result card: .details h3.title a, img in .image. */
     private fun Element.toSearchResult(): SearchResponse? {
         val href = selectFirst(".details h3.title a")?.attr("href")
             ?: selectFirst("a")?.attr("href") ?: return null
         if (!href.startsWith("http")) return null
         val img = selectFirst(".image img")
-        val title = selectFirst("h3.title a")?.text()?.trim()
+        val rawTitle = selectFirst("h3.title a")?.text()?.trim()
             ?: img?.attr("alt")?.trim() ?: return null
-        val year = selectFirst("span.year")?.text()?.trim()?.toIntOrNull()
-            ?: Regex("\\((\\d{4})\\)").find(title)?.groupValues?.get(1)?.toIntOrNull()
-        return if (title.contains("Season", true)) {
-            newTvSeriesSearchResponse(cleanTitle(title), href, TvType.TvSeries) {
-                this.posterUrl = img?.attr("src")
+        return buildSearch(rawTitle, href, img?.attr("src")?.ifBlank { null })
+    }
+
+    /** shared card builder: cleaned title, year, quality badge, series/movie. */
+    private fun buildSearch(rawTitle: String, href: String, poster: String?): SearchResponse? {
+        val title = displayTitle(rawTitle)
+        val year = yearOf(rawTitle)
+            ?: Regex("""\b(19|20)\d{2}\b""").find(rawTitle)?.groupValues?.get(0)?.toIntOrNull()
+        val quality = badge(rawTitle)
+        // "Seaosn" is the site's own recurring typo of "Season"
+        val isSeries = Regex("""(?i)\bSea[so]+n\s*\d+""").containsMatchIn(rawTitle) ||
+            href.contains("webseries", true)
+        return if (isSeries) {
+            newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
+                this.posterUrl = upscalePoster(poster)
                 this.year = year
+                this.quality = orderBadge(quality, rawTitle)
             }
         } else {
-            newMovieSearchResponse(cleanTitle(title), href, TvType.Movie) {
-                this.posterUrl = img?.attr("src")
+            newMovieSearchResponse(title, href, TvType.Movie) {
+                this.posterUrl = upscalePoster(poster)
                 this.year = year
+                this.quality = orderBadge(quality, rawTitle)
             }
         }
     }
+
+    /**
+     * The quality badge wins; a title with no quality word falls back to the
+     * "New Episode" / "Hindi WebSeries" category badge, which never maps to
+     * a real quality and stays null otherwise.
+     */
+    private fun orderBadge(quality: SearchQuality?, rawTitle: String): SearchQuality? =
+        quality ?: run {
+            val span = Regex("""(?i)\b(?:HD|CAM|CAMHD)\b""").containsMatchIn(rawTitle)
+            if (span) SearchQuality.HD else null
+        }
 
     // ---------------- Details ----------------
 
     override suspend fun load(url: String): LoadResponse {
         val doc = app.get(url, headers = ua).document
         val h1 = doc.selectFirst("h1")?.text()?.trim() ?: ""
-        val year = Regex("\\((\\d{4})\\)").find(h1)?.groupValues?.get(1)?.toIntOrNull()
-        val title = h1.replace(Regex("\\s*\\(\\d{4}\\)\\s*$"), "").trim().ifBlank { h1 }
+        val rawTitle = h1.ifBlank {
+            doc.selectFirst("meta[property=og:title]")?.attr("content")?.trim() ?: ""
+        }
+        val year = yearOf(rawTitle)
+        val title = displayTitle(rawTitle)
         val plot = doc.selectFirst("meta[property=og:description]")?.attr("content")?.trim()
         val poster = doc.selectFirst("div.poster img")?.attr("src")
             ?: doc.selectFirst("meta[itemprop=image]")?.attr("content")
@@ -165,18 +225,18 @@ class HDMovie2Provider : MainAPI() {
         }.distinctBy { it.url }.filter { it.url != url }
 
         val isSeries = servers.any { it.episode != null } ||
-            h1.contains("Season", true) ||
+            Regex("""(?i)\bSea[so]+n\s*\d+""").containsMatchIn(rawTitle) ||
             url.contains("season", true)
 
         if (isSeries) {
-            val season = Regex("""Season\s*(\d+)""", RegexOption.IGNORE_CASE).find(h1)
+            val season = Regex("""Sea[so]+n\s*(\d+)""", RegexOption.IGNORE_CASE).find(rawTitle)
                 ?.groupValues?.get(1)?.toIntOrNull() ?: 1
             val epMap = LinkedHashMap<Int, MutableList<HdmSource>>()
             servers.forEach { s ->
                 val ep = s.episode ?: return@forEach
                 epMap.getOrPut(ep) { mutableListOf() }.add(s)
             }
-            val art = HdmTmdb.artwork(cleanTitle(title), year, isMovie = false)
+            val art = HdmTmdb.artwork(HdmTmdb.searchTitle(rawTitle), year, isMovie = false)
             val tmdbEps = art.id?.let { HdmTmdb.episodes(it, season, epMap.keys.toList()) }.orEmpty()
             val episodes = epMap.entries.sortedBy { it.key }.map { (ep, list) ->
                 val meta = tmdbEps[ep]
@@ -186,20 +246,22 @@ class HDMovie2Provider : MainAPI() {
                     this.episode = ep
                     this.description = meta?.description
                     this.posterUrl = meta?.still ?: poster
+                    meta?.airDate?.takeIf { it.isNotBlank() }?.let { d -> this.addDate(d, "yyyy-MM-dd") }
                 }
             }
             return newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
-                this.posterUrl = poster
-                this.backgroundPosterUrl = art.backdrop ?: backdrop
+                this.posterUrl = upscalePoster(poster)
+                this.backgroundPosterUrl = art.backdrop ?: upscalePoster(backdrop)
                 this.year = year ?: metaYear(tmdbEps)
                 this.plot = plot
                 this.recommendations = recommendations
-            }        }
+            }
+        }
 
-        val art = HdmTmdb.artwork(cleanTitle(title), year, isMovie = true)
+        val art = HdmTmdb.artwork(HdmTmdb.searchTitle(rawTitle), year, isMovie = true)
         return newMovieLoadResponse(title, url, TvType.Movie, servers.distinctBy { it.url }.toJson()) {
-            this.posterUrl = poster
-            this.backgroundPosterUrl = art.backdrop ?: backdrop
+            this.posterUrl = upscalePoster(poster)
+            this.backgroundPosterUrl = art.backdrop ?: upscalePoster(backdrop)
             this.logoUrl = art.logo
             this.year = year
             this.plot = plot
@@ -220,24 +282,21 @@ class HDMovie2Provider : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val sources = parseJson<List<HdmSource>>(data) ?: return false
-        // every server of the file resolves concurrently; one blocked host
-        // can never hold back the links of the others
+        // every server resolves concurrently; one blocked host can never
+        // hold back the links of the others
         sources.amap { s ->
             runCatching { loadExtractor(s.url, mainUrl, subtitleCallback, callback) }
         }
         return true
     }
-
-    /** strip the noise only for matching; the visible title keeps the site text */
-    private fun cleanTitle(title: String): String =
-        TITLE_JUNK.replace(title, " ").replace(Regex("[–—:]+"), " ")
-            .replace(Regex("\\s+"), " ").trim().ifBlank { title }
 }
 
-// ===================== TMDB models =====================
+// ===================== TMDB (folded into this provider) =====================
 
+@JsonIgnoreProperties(ignoreUnknown = true)
 data class TmdbSearchResponse(val results: List<TmdbSearchItem>? = null)
 
+@JsonIgnoreProperties(ignoreUnknown = true)
 data class TmdbSearchItem(
     val id: Int? = null,
     val title: String? = null,
@@ -248,18 +307,22 @@ data class TmdbSearchItem(
     @JsonProperty("first_air_date") val firstAirDate: String? = null,
 )
 
+@JsonIgnoreProperties(ignoreUnknown = true)
 data class TmdbImagesResponse(
     val logos: List<TmdbImageItem>? = null,
     val backdrops: List<TmdbImageItem>? = null,
 )
 
+@JsonIgnoreProperties(ignoreUnknown = true)
 data class TmdbImageItem(
     @JsonProperty("file_path") val filePath: String? = null,
     @JsonProperty("iso_639_1") val iso6391: String? = null,
 )
 
+@JsonIgnoreProperties(ignoreUnknown = true)
 data class TmdbSeason(val episodes: List<TmdbEpisode>? = null)
 
+@JsonIgnoreProperties(ignoreUnknown = true)
 data class TmdbEpisode(
     val name: String? = null,
     val overview: String? = null,
@@ -268,10 +331,135 @@ data class TmdbEpisode(
     @JsonProperty("episode_number") val episodeNumber: Int? = null,
 )
 
-/** What TMDB adds to one episode: title, description, thumbnail, release year. */
+/** What TMDB adds to one episode: title, description, thumbnail, air date. */
 data class HdmEpisodeMeta(
     val name: String?,
     val description: String?,
     val still: String?,
     val airDate: String?
 )
+
+/**
+ * TMDB for HDMovie2 (same matching rules as the Castle / 4K-HDHub extensions):
+ *
+ * 1. Search with the year first (primary_release_year / first_air_date_year),
+ *    then again with the name only when the year search comes back empty.
+ * 2. Name filter (mandatory): only results whose title / original title is an
+ *    exact match (case-insensitive) survive. A year match never overrides a
+ *    name mismatch.
+ * 3. Final pick among the exact-name results, in this order:
+ *      a. exact year match
+ *      b. otherwise ±1 year
+ *      c. otherwise the single exact-name result (year ignored)
+ *      d. otherwise nothing is taken from TMDB.
+ *
+ * Artwork language order:
+ *      backdrop: no language (null) -> en -> hi -> bn -> any
+ *      logo:     en -> no language (null) -> hi -> bn -> any (never svg)
+ * Episodes: TMDB title, description, still (thumbnail) and air date per
+ * season/episode of the site page.
+ */
+object HdmTmdb {
+    private const val API = "https://api.themoviedb.org/3"
+    private const val KEY = "1865f43a0549ca50d341dd9ab8b29f49"
+    private const val IMG = "https://image.tmdb.org/t/p/original"
+
+    private val mapper = jacksonObjectMapper().apply {
+        configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
+    }
+
+    data class TmdbArtwork(val id: Int?, val backdrop: String?, val logo: String?)
+
+    /** normalized name for comparison */
+    private fun norm(s: String?) = s?.trim()?.replace(Regex("\\s+"), " ")?.lowercase()
+
+    private fun TmdbSearchItem.year(): Int? =
+        (releaseDate ?: firstAirDate)?.take(4)?.toIntOrNull()
+
+    private fun TmdbSearchItem.sameName(query: String): Boolean {
+        val q = norm(query)
+        return listOf(title, name, originalTitle, originalName).any { norm(it) == q }
+    }
+
+    private suspend inline fun <reified T> getJson(url: String): T =
+        mapper.readValue(app.get(url).text)
+
+    /**
+     * Site-title cleaning for the TMDB query ONLY (the app always shows the
+     * cleaned site title, see [displayTitle]): "Name (2026) Hindi Dubbed
+     * Netflix" -> "Name".
+     */
+    fun searchTitle(siteTitle: String): String {
+        var t = siteTitle
+        // "Name (2026) ..." / "Name (Season 1) ..." -> "Name"
+        Regex("^(.*?)\\s*\\((?:\\d{4}|Season\\s*[^)]*)\\)", RegexOption.IGNORE_CASE)
+            .find(t)?.let { t = it.groupValues[1] }
+        // drop (...) and [...] groups left in the head
+        t = t.replace(Regex("\\([^)]*\\)|\\[[^]]*\\]"), " ")
+        return t.replace(Regex("\\s+"), " ").trim(' ', '.', ':', '-', '–', '—').trim()
+            .ifBlank { siteTitle }
+    }
+
+    suspend fun artwork(title: String, year: Int?, isMovie: Boolean): TmdbArtwork {
+        val kind = if (isMovie) "movie" else "tv"
+        return try {
+            if (title.isBlank()) return TmdbArtwork(null, null, null)
+            val query = URLEncoder.encode(title, "UTF-8")
+
+            suspend fun exactResults(extra: String) = getJson<TmdbSearchResponse>(
+                "$API/search/$kind?api_key=$KEY&query=$query$extra"
+            ).results.orEmpty().filter { it.id != null && it.sameName(title) }
+
+            // step 1: name + year, then name only
+            val yearParam = if (isMovie) "primary_release_year" else "first_air_date_year"
+            val exact = (year?.let { exactResults("&$yearParam=$it") }.orEmpty())
+                .ifEmpty { exactResults("") }
+            if (exact.isEmpty()) return TmdbArtwork(null, null, null)
+
+            // step 3: exact year -> +-1 year -> single exact-name result
+            val match = year?.let { y ->
+                exact.firstOrNull { it.year() == y }
+                    ?: exact.firstOrNull { it.year()?.let { r -> kotlin.math.abs(r - y) <= 1 } == true }
+            } ?: exact.singleOrNull() ?: return TmdbArtwork(null, null, null)
+
+            val images = getJson<TmdbImagesResponse>("$API/$kind/${match.id}/images?api_key=$KEY")
+            fun TmdbImageItem.isSvg() = filePath?.endsWith(".svg", ignoreCase = true) == true
+            fun pick(list: List<TmdbImageItem>?, order: List<String?>): String? {
+                val items = list?.filter { !it.filePath.isNullOrBlank() && !it.isSvg() }.orEmpty()
+                return (order.firstNotNullOfOrNull { l -> items.firstOrNull { it.iso6391 == l } }
+                    ?: items.firstOrNull())?.filePath?.let { "$IMG$it" }
+            }
+            TmdbArtwork(
+                match.id,
+                pick(images.backdrops, listOf(null, "en", "hi", "bn")),
+                pick(images.logos, listOf("en", null, "hi", "bn"))
+            )
+        } catch (_: Exception) {
+            TmdbArtwork(null, null, null)
+        }
+    }
+
+    private fun TmdbEpisode.meta() = HdmEpisodeMeta(
+        name?.trim()?.ifBlank { null },
+        overview?.trim()?.ifBlank { null },
+        stillPath?.takeIf { it.isNotBlank() }?.let { "$IMG$it" },
+        airDate?.takeIf { it.isNotBlank() }
+    )
+
+    /** Episode title / description / thumbnail / air date keyed by site episode number. */
+    suspend fun episodes(
+        tvId: Int,
+        season: Int,
+        siteEpisodes: List<Int>
+    ): Map<Int, HdmEpisodeMeta> {
+        if (siteEpisodes.isEmpty()) return emptyMap()
+        return try {
+            val json = getJson<TmdbSeason>("$API/tv/$tvId/season/$season?api_key=$KEY")
+            json.episodes.orEmpty()
+                .mapNotNull { ep -> ep.episodeNumber?.let { it to ep.meta() } }
+                .toMap()
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+}
