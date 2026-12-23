@@ -18,7 +18,7 @@ data class HubFile(
 )
 
 class FourKHDHubProvider : MainAPI() {
-    override var mainUrl = "https://4khdhub.one"
+    override var mainUrl = "https://4khdhub.lol"
     override var name = "4K-HDHub"
     override var lang = "hi"
     override val hasMainPage = true

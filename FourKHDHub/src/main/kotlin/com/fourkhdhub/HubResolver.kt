@@ -17,13 +17,18 @@ import java.net.URLDecoder
 /**
  * 4K-HDHub link chain:
  * greenmotors (?id=) -> s('o','...') -> b64 -> b64 -> rot13 -> b64 -> JSON {o: b64(target)}
- * -> hubcloud.ist/drive/ID  (or hubdrive.bar/file/N which links to the same hubcloud drive)
+ * -> hubcloud.<tld>/drive/ID  (or hubdrive.blog/file/N which links to the same hubcloud drive)
  * -> gamerxyt.com/hubcloud.php -> server buttons.
  *
  * Kept: FSL / FSLv2 (signed R2, plays with no headers), Buzz, PixelServer (when alive),
  * MGT (transfer.it -> MEGA), Watch Online (only if not a duplicate),
- * HubDrive Direct/Instant Download (Try Instant Start / Download Here -> signed R2).
- * Dropped: Server : 10Gbps (Google / googleusercontent, ExoPlayer can't play), Telegram.
+ * HubDrive Direct/Instant Download (r2.dev, or the ddl3.*.workers.dev Google Drive
+ * proxy - verified: video/matroska, 206 range support, no headers needed),
+ * T3 (t3dl.php -> 302 -> signed R2 mkv; the 10Gbps successor),
+ * Server : 10Gbps + Google/googleusercontent links (resolving the redirect chain).
+ * Dropped: Telegram, ZipDisk,
+ * TBOX (new server - every delivery is a deflate .zip wrap, even single .mkv files
+ * arrive as .mkv.zip with Content-Type application/x-zip -> not playable).
  */
 object HubResolver {
     val ua = mapOf(
@@ -159,12 +164,26 @@ object HubResolver {
             if (text.contains("Telegram", true)) continue
             // ZipDisk = .mkv.zip archive, not playable
             if (text.contains("ZipDisk", true) || href.substringBefore("?").endsWith(".zip", true)) continue
-            // Never Google: 10Gbps server -> googleusercontent
-            if (text.contains("10Gbps", true) || href.contains("googleusercontent") ||
-                href.contains("gpdl.") || href.contains("pixel.hubcloud")
-            ) continue
+            // TBOX = deflate .zip wrap around the file (verified: single .mkv arrives as
+            // .mkv.zip, Content-Type application/x-zip) -> not playable in ExoPlayer
+            if (text.contains("TBOX", true) || href.contains("/drive/zd/", true)) continue
+            // dead pixeldrain look-alike proxy on hubcloud itself
+            if (href.contains("pixel.hubcloud")) continue
             runCatching {
                 when {
+                    // T3 = the new fast server (10Gbps successor): t3dl.php 302s to a
+                    // signed R2 mkv that plays with no headers (verified range support)
+                    text.contains("T3", true) || href.contains("t3dl.php", true) ->
+                        t3(href, label, seenUrls, callback)
+
+                    // Server : 10Gbps -> gpdl/google redirect chain -> direct url
+                    text.contains("10Gbps", true) || href.contains("gpdl", true) ->
+                        tenGbps(href, label, seenUrls, callback)
+
+                    // direct Google Drive / googleusercontent links (10Gbps target)
+                    href.contains("drive.google", true) || href.contains("googleusercontent", true) ->
+                        gdrive(href, label, seenUrls, callback)
+
                     text.contains("FSLv2", true) -> emit("FSLv2", label, href, null, seenUrls, callback)
                     text.contains("FSL", true) -> emit("FSL", label, href, null, seenUrls, callback)
                     text.contains("Buzz", true) -> buzz(href, label, seenUrls, callback)
@@ -183,8 +202,12 @@ object HubResolver {
 
     /**
      * hubdrive.blog/file/N "Direct/Instant Download" button. The page POSTs the file id to
-     * ajax.php?ajax=direct-download and lands on /newdl, where "Try Instant Start" and
-     * "Download Here [size]" both point at data.gd - a signed R2 url that plays with no headers.
+     * ajax.php?ajax=direct-download and answers a /dl/ landing url; that page's
+     * "Try Instant Start" / "Download Here [size]" buttons hold the real url - either a
+     * pub-*.r2.dev signed file, or (new) a ddl3.*.workers.dev Google Drive proxy
+     * (b64 drive id + token; verified: serves video/x-matroska with 206 range support
+     * and no extra headers). The ajax data.gd field keeps a raw-id workers.dev url that
+     * answers 500, so the /dl/ page is the source of truth.
      */
     private suspend fun hubDriveInstant(
         fileUrl: String,
@@ -207,10 +230,45 @@ object HubResolver {
         )
         val obj = runCatching { JSONObject(res.text) }.getOrNull() ?: return
         if (obj.optString("code") != "200") return
+
+        // 1) /dl/ landing page -> Download Here / Try Instant Start
+        val dlPath = obj.optString("file")
+        if (dlPath.isNotBlank()) runCatching {
+            // the /dl/ url carries the file name in b64 (?n=...) - zip packs are not playable.
+            // URLDecoder turns base64 '+' into space, so restore it before decoding.
+            val fileName = Regex("[?&]n=([^&]+)").find(dlPath)?.groupValues?.get(1)
+                ?.let {
+                    runCatching { b64(java.net.URLDecoder.decode(it, "UTF-8").replace(" ", "+")) }.getOrNull()
+                }
+            val isZip = fileName?.lowercase()?.endsWith(".zip") == true
+            if (!isZip) {
+                val dlDoc = app.get(
+                    baseUrl(fileUrl) + dlPath,
+                    headers = ua,
+                    referer = fileUrl
+                ).document
+                for (a in dlDoc.select("a[href]")) {
+                    val h = a.attr("abs:href").ifBlank { a.attr("href") }
+                    if (!h.startsWith("http") || h.contains("hubdrive.blog")) continue
+                    val text = a.text().trim()
+                    val isDlButton = text.startsWith("Download Here", true) ||
+                        text.startsWith("Try Instant", true)
+                    val isKnownHost = h.contains("workers.dev", true) ||
+                        h.contains(".r2.dev", true) ||
+                        h.contains("r2.cloudflarestorage.com", true) ||
+                        h.contains("data.gd", true)
+                    if (!isDlButton && !isKnownHost) continue
+                    val server = if (h.contains("workers.dev", true)) "HubDrive GDrive" else "HubDrive"
+                    emit(server, label, h, null, seenUrls, callback)
+                }
+            }
+        }
+
+        // 2) legacy fallback: data.gd direct http file (signed R2 / data.gd)
         val gd = obj.optJSONObject("data")?.optString("gd").orEmpty()
-        // gd can also be a Google Drive id (login-walled) - only direct http files are playable
-        if (!gd.startsWith("http") || gd.contains("googleusercontent") || gd.contains("drive.google")) return
-        emit("HubDrive", label, gd, null, seenUrls, callback)
+        if (gd.startsWith("http") && !gd.contains("googleusercontent") && !gd.contains("drive.google")) {
+            emit("HubDrive", label, gd, null, seenUrls, callback)
+        }
     }
 
     /**
@@ -262,12 +320,56 @@ object HubResolver {
         )
     }
 
-    /** Watch Online = hbplay.pages.dev/?u=b64(url). Usually the same FSL url -> skipped as duplicate. */
+    /** Watch Online = play4u.pages.dev/?u=b64(url) (hbplay successor). Usually the same FSL url -> skipped as duplicate. googleusercontent decodes die with 403. */
     private suspend fun watch(href: String, label: String, seenUrls: MutableSet<String>, callback: (ExtractorLink) -> Unit) {
         val u = Regex("[?&]u=([^&]+)").find(href)?.groupValues?.get(1) ?: return
         val real = runCatching { b64(URLDecoder.decode(u, "UTF-8")) }.getOrNull() ?: return
         if (!real.startsWith("http") || real.contains("googleusercontent")) return
         emit("Watch", label, real, null, seenUrls, callback)
+    }
+
+    /**
+     * T3 Server (new, the 10Gbps successor): hubcloud /drive/t3dl.php?id=<driveId> answers
+     * 302 with a signed R2 url to the real file (verified: .mkv, Accept-Ranges, no referer
+     * needed). Works for both GET and HEAD.
+     */
+    private suspend fun t3(href: String, label: String, seenUrls: MutableSet<String>, callback: (ExtractorLink) -> Unit) {
+        val direct = resolveFinalUrl(href) ?: return
+        // resolveFinalUrl returns the input when there was no Location - that means the
+        // server answered an error page, nothing to play
+        if (direct == href || !direct.startsWith("http")) return
+        emit("T3", label, direct, null, seenUrls, callback)
+    }
+
+    /**
+     * Server : 10Gbps (hubcloud's Google-backed server; disabled site-wide at the time of
+     * writing, re-enabled here): follow the redirect chain and keep the final direct url.
+     * Some chains land on a wrapper page whose url keeps the target in a link= param.
+     * Same flow the Mlsbd HubCloud extractor ships for the same backend.
+     */
+    private suspend fun tenGbps(href: String, label: String, seenUrls: MutableSet<String>, callback: (ExtractorLink) -> Unit) {
+        var redirect = resolveFinalUrl(href) ?: href
+        if (redirect.contains("link=")) {
+            val raw = redirect.substringAfter("link=")
+            redirect = runCatching { URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
+        }
+        if (!redirect.startsWith("http")) return
+        emit("10Gbps", label, redirect, null, seenUrls, callback)
+    }
+
+    /**
+     * Direct Google links on the buttons (10Gbps target): googleusercontent urls stream as-is;
+     * drive.google.com file links become the drive.usercontent download endpoint.
+     */
+    private suspend fun gdrive(href: String, label: String, seenUrls: MutableSet<String>, callback: (ExtractorLink) -> Unit) {
+        val url = if (href.contains("drive.google", true)) {
+            val id = Regex("/file/d/([A-Za-z0-9_-]+)").find(href)?.groupValues?.get(1)
+                ?: Regex("[?&]id=([A-Za-z0-9_-]+)").find(href)?.groupValues?.get(1)
+            if (id != null) "https://drive.usercontent.google.com/download?id=$id&export=download&confirm=t" else href
+        } else {
+            href
+        }
+        emit("GDrive", label, url, null, seenUrls, callback)
     }
 
     /** pixeldrain.dev/u/ID -> api/file/ID (skip dead placeholder negn6f) */
