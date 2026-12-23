@@ -92,15 +92,24 @@ class HDMovie2Provider : MainAPI() {
             newTvSeriesSearchResponse(cleanTitle(title), href, TvType.TvSeries) {
                 this.posterUrl = img?.attr("src")
                 this.year = year
-                this.quality = badge?.let { com.lagradost.cloudstream3.utils.getQualityFromName(it) }
+                this.quality = badge?.let { searchQuality(it) }
             }
         } else {
             newMovieSearchResponse(cleanTitle(title), href, TvType.Movie) {
                 this.posterUrl = img?.attr("src")
                 this.year = year
-                this.quality = badge?.let { com.lagradost.cloudstream3.utils.getQualityFromName(it) }
+                this.quality = badge?.let { searchQuality(it) }
             }
         }
+    }
+
+    /** span.quality badge -> SearchQuality (genre markers map to null) */
+    private fun searchQuality(badge: String?): SearchQuality? = when (badge?.trim()?.lowercase()) {
+        "4k", "uhd" -> SearchQuality.Q_2160
+        "1080p", "fhd", "hd" -> SearchQuality.Hd
+        "720p" -> SearchQuality.Hd
+        "480p", "sd", "camhd", "hdtc", "cam" -> SearchQuality.Sd
+        else -> null
     }
 
     /** search result card: .image img, h3.title a, span.year meta */
