@@ -24,6 +24,14 @@ class HDHub4uPlugin : Plugin() {
         registerExtractorAPI(WatchHd())     // watchhd.upns.live player links
         registerExtractorAPI(TurboEmbed())  // turboembed.com direct urls (TurboVid backup)
 
+        // mirror platform pages reached through hblinks archives and watch
+        // buttons of newer posts
+        registerExtractorAPI(Multicloudlinks()) // multicloudlinks.* view + watch pages
+        registerExtractorAPI(Gdbazar())     // gdbazar.* mirror files
+        registerExtractorAPI(Filepress())   // filepress.* SPA files
+        registerExtractorAPI(FileBee())     // filebee.* (same platform)
+        registerExtractorAPI(Hub4k())       // 4khdhub.* movie / series pages
+
         // PA player family. play4u is registered first so the hdplay4u.tv
         // prefix check wins for its own domain (reverse iteration order).
         registerExtractorAPI(Play4u())      // play4u.org watch pages

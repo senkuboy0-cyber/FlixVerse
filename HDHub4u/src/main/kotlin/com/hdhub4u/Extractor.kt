@@ -852,7 +852,10 @@ open class HubCdn : ExtractorApi() {
                 val reurl = Regex("""reurl\s*=\s*["']([^"']+)["']""").find(html)?.groupValues?.get(1)
                     ?: return
                 val r = Regex("""[?&]r=([^&'" ]+)""").find(reurl)?.groupValues?.get(1) ?: return
-                val dlUrl = runCatching { b64d(r) }.getOrNull() ?: return
+                // the payload can arrive url-encoded; decode before base64
+                val dlUrl = runCatching { b64d(r) }.getOrNull()
+                    ?: runCatching { b64d(URLDecoder.decode(r, "UTF-8")) }.getOrNull()
+                    ?: return
                 Regex("""[?&]link=([^&]+)""").find(dlUrl)?.groupValues?.get(1)
                     ?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrNull() }
             }
