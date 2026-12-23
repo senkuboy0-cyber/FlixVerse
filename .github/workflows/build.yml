@@ -42,6 +42,7 @@ jobs:
           ./gradlew Einthusan:make
           ./gradlew HDPlay4u:make
           ./gradlew PvrPlay:make
+          ./gradlew HDHub4u:make
           ./gradlew makePluginsJson
           mkdir -p build
           cp Mlsbd/build/*.cs3 build/
@@ -55,6 +56,7 @@ jobs:
           cp Einthusan/build/*.cs3 build/
           cp HDPlay4u/build/*.cs3 build/
           cp PvrPlay/build/*.cs3 build/
+          cp HDHub4u/build/*.cs3 build/
           echo '{
             "name": "FlixVerse",
             "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/assets/icons/transparency.png",
