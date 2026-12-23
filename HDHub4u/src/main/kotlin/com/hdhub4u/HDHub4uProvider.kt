@@ -318,7 +318,8 @@ class HDHub4uProvider : MainAPI() {
         // no episode and no watch link -> dropped
         val rows = LinkedHashMap<Int, MutableList<Pair<String, String>>>()
         var currentEp: Int? = null
-        doc.select("h3").forEach { h ->
+        // episode rows can be h3 (Signal), h4 (Friends / Game of Thrones) or h5
+        doc.select("h3, h4, h5").forEach { h ->
             val links = h.select("a[href]").mapNotNull { a ->
                 val href = fixUrlNull(a.attr("href")) ?: return@mapNotNull null
                 val label = a.text().trim()
@@ -329,9 +330,10 @@ class HDHub4uProvider : MainAPI() {
             val rowText = h.text()
             val epFromText = EPISODE_TEXT.find(rowText)?.groupValues?.get(1)?.toIntOrNull()
                 ?: E_ROW_TEXT.find(rowText)?.groupValues?.get(1)?.toIntOrNull()
+            // /ep-01 watch urls carry no trailing slash
             val epFromUrl = links.firstOrNull {
                 WATCH_HOST.containsMatchIn(it.second) || WATCH2_HOST.containsMatchIn(it.second)
-            }?.second?.let { Regex("""/ep-(\d+)/""").find(it)?.groupValues?.get(1)?.toIntOrNull() }
+            }?.second?.let { Regex("""/ep-(\d+)""").find(it)?.groupValues?.get(1)?.toIntOrNull() }
             val ep = epFromText ?: epFromUrl
             if (ep != null) {
                 currentEp = ep
@@ -340,12 +342,12 @@ class HDHub4uProvider : MainAPI() {
                 rows[currentEp]!!.addAll(links)
             }
         }
-        // fallback: no h3 rows parsed but episode-numbered buttons exist
+        // fallback: no rows parsed but episode-numbered buttons exist
         if (rows.isEmpty()) {
             buttons.forEach { (label, href) ->
                 val ep = EPISODE_TEXT.find(label)?.groupValues?.get(1)?.toIntOrNull()
                     ?: E_ROW_TEXT.find(label)?.groupValues?.get(1)?.toIntOrNull()
-                    ?: Regex("""/ep-(\d+)/""").find(href)?.groupValues?.get(1)?.toIntOrNull()
+                    ?: Regex("""/ep-(\d+)""").find(href)?.groupValues?.get(1)?.toIntOrNull()
                     ?: return@forEach
                 rows.getOrPut(ep) { mutableListOf() }.add(label to href)
             }
@@ -358,7 +360,7 @@ class HDHub4uProvider : MainAPI() {
         val play = firstWatch?.let { fetchPlay(it) }
 
         val season = Regex("""\(Season\s*(\d+)\)""", RegexOption.IGNORE_CASE).find(siteTitle)?.groupValues?.get(1)?.toIntOrNull()
-            ?: firstWatch?.let { Regex("""/s-(\d+)/""").find(it)?.groupValues?.get(1)?.toIntOrNull() }
+            ?: firstWatch?.let { Regex("""/s-(\d+)""").find(it)?.groupValues?.get(1)?.toIntOrNull() }
             ?: series?.season
             ?: play?.season
             ?: 1

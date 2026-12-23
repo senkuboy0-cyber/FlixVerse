@@ -13,20 +13,21 @@ class HDHub4uPlugin : Plugin() {
         // Download host extractors. One open base class per family: its
         // mainUrl prefix routes every domain of that family through
         // loadExtractor.
-        registerExtractorAPI(HubCloudExtractor())    // hubcloud.* drive + box pages
-        registerExtractorAPI(HubDriveExtractor())    // hubdrive.* file pages
-        registerExtractorAPI(HubCdnExtractor())      // hubcdn.* file pages
-        registerExtractorAPI(GoFileExtractor())      // gofile.io (HubCloud box button)
-        registerExtractorAPI(VidaraaExtractor())     // vidaraa.cc + ogbnequ.store backup
-        registerExtractorAPI(StreamTapeExtractor())  // streamtape.* watch links
-        registerExtractorAPI(HdStream4uExtractor())  // hdstream4u.com watch iframes
-        registerExtractorAPI(TurboVidExtractor())    // hubstream.art player-2 links
-        registerExtractorAPI(WatchHdExtractor())     // watchhd.upns.live player links
+        registerExtractorAPI(HubCloud())    // hubcloud.* drive + box pages
+        registerExtractorAPI(HubDrive())    // hubdrive.* file pages
+        registerExtractorAPI(HubCdn())      // hubcdn.* file pages
+        registerExtractorAPI(GoFile())      // gofile.io (HubCloud box button)
+        registerExtractorAPI(Vidaraa())     // vidaraa.cc + ogbnequ.store backup
+        registerExtractorAPI(StreamTape())  // streamtape.* watch links
+        registerExtractorAPI(HdStream4u())  // hdstream4u.com watch iframes
+        registerExtractorAPI(TurboVid())    // hubstream.art player-2 links
+        registerExtractorAPI(WatchHd())     // watchhd.upns.live player links
+        registerExtractorAPI(TurboEmbed())  // turboembed.com direct urls (TurboVid backup)
 
         // PA player family. play4u is registered first so the hdplay4u.tv
         // prefix check wins for its own domain (reverse iteration order).
-        registerExtractorAPI(Play4uExtractor())      // play4u.org watch pages
-        registerExtractorAPI(HdPlayExtractor())      // hdplay4u.tv watch pages
-        registerExtractorAPI(PlayDriveExtractor())   // playdrive.vip watch pages
+        registerExtractorAPI(Play4u())      // play4u.org watch pages
+        registerExtractorAPI(HdPlay())      // hdplay4u.tv watch pages
+        registerExtractorAPI(PlayDrive())   // playdrive.vip watch pages
     }
 }
