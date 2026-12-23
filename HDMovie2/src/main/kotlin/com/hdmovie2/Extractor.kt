@@ -69,7 +69,6 @@ private val MEDIA_EXT = Regex(
 
 /** AES helpers for the AbyssPlayer static decrypt (javax.crypto, no WebView needed) */
 private object AbyssCrypto {
-    private val cipher = javax.crypto.Cipher.getInstance("AES/CTR/NoPadding")
     private val md5 = java.security.MessageDigest.getInstance("MD5")
 
     /** md5 hex of the secret, 32 lowercase chars */
@@ -83,8 +82,9 @@ private object AbyssCrypto {
         val keyBytes = keyHex(secret)
         val cipherKey = javax.crypto.spec.SecretKeySpec(keyBytes, "AES")
         val counter = javax.crypto.spec.IvParameterSpec(keyBytes.copyOfRange(0, 16))
-        return cipher.init(javax.crypto.Cipher.DECRYPT_MODE, cipherKey, counter)
-            .doFinal(data)
+        val c = javax.crypto.Cipher.getInstance("AES/CTR/NoPadding")
+        c.init(javax.crypto.Cipher.DECRYPT_MODE, cipherKey, counter)
+        return c.doFinal(data)
     }
 
     /** media field: each char's low byte (JS charCodeAt & Uint8Array wrap) */
@@ -130,7 +130,7 @@ class Hdm2PlayerExtractor : ExtractorApi() {
         }
     }
 
-    private fun emit(server: String, link: String, referer: String, callback: (ExtractorLink) -> Unit) {
+    private suspend fun emit(server: String, link: String, referer: String, callback: (ExtractorLink) -> Unit) {
         callback.invoke(
             newExtractorLink(name, "$server · $name", link, ExtractorLinkType.M3U8) {
                 this.quality = Qualities.Unknown.value

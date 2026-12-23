@@ -2,8 +2,10 @@ package com.hdmovie2
 
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.amap
 import com.lagradost.cloudstream3.utils.AppUtils.parseJson
 import com.lagradost.cloudstream3.utils.AppUtils.toJson
+import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.loadExtractor
 import org.jsoup.nodes.Element
 
@@ -90,13 +92,13 @@ class HDMovie2Provider : MainAPI() {
             newTvSeriesSearchResponse(cleanTitle(title), href, TvType.TvSeries) {
                 this.posterUrl = img?.attr("src")
                 this.year = year
-                this.quality = getQualityFromName(badge)
+                this.quality = badge?.let { com.lagradost.cloudstream3.utils.getQualityFromName(it) }
             }
         } else {
             newMovieSearchResponse(cleanTitle(title), href, TvType.Movie) {
                 this.posterUrl = img?.attr("src")
                 this.year = year
-                this.quality = getQualityFromName(badge)
+                this.quality = badge?.let { com.lagradost.cloudstream3.utils.getQualityFromName(it) }
             }
         }
     }
@@ -175,7 +177,6 @@ class HDMovie2Provider : MainAPI() {
                     this.episode = ep
                     this.description = meta?.description
                     this.posterUrl = meta?.still ?: poster
-                    this.releaseDate = meta?.airDate
                 }
             }
             return newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
