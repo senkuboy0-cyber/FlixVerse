@@ -147,22 +147,23 @@ object HubResolver {
                 ?.takeIf { targetKey(it) !in directKeys }
         }.filterNotNull().distinctBy { targetKey(it) }
 
-        // 4) dispatch: watch/iframe sources first, then downloads - all parallel
+        // 4) dispatch in two strictly ordered phases:
+        //    a) watch/iframe sources run in parallel but are AWAITED fully, so
+        //       their video urls and subtitle urls reach Cloudstream first
+        //    b) then every download url works at the same time (parallel)
         val watchTargets = (others + innerClouds + hubDrives)
             .filter { WATCH_HOST.containsMatchIn(it) }
         val downloadTargets = (others + directClouds + innerClouds + hubDrives)
             .filterNot { it in watchTargets }
 
         val seenKeys: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
-        val ordered = watchTargets + downloadTargets
-        val jobs = ordered.map { target ->
-            async {
-                if (!seenKeys.add(targetKey(target))) return@async
-                runCatching {
-                    loadExtractor(target, "$mainUrl/", subtitleCallback, callback)
-                }
+        suspend fun dispatch(target: String) {
+            if (!seenKeys.add(targetKey(target))) return
+            runCatching {
+                loadExtractor(target, "$mainUrl/", subtitleCallback, callback)
             }
         }
-        jobs.awaitAll()
+        watchTargets.map { target -> async { dispatch(target) } }.awaitAll()
+        downloadTargets.map { target -> async { dispatch(target) } }.awaitAll()
     }
 }

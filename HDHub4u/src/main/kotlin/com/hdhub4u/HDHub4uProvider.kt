@@ -367,10 +367,22 @@ class HDHub4uProvider : MainAPI() {
         val paSeason = series?.seasons?.get(season.toString())
         val paEpisodes = paSeason?.episodes
 
+        // TMDB episode metadata (title / description / air date / still) for
+        // this exact season; the season number comes from the site title
+        val tmdbSeason = Tmdb.seasonEpisodes(
+            tmdbId = play?.tmdbId,
+            imdbId = imdbId ?: series?.imdbId ?: play?.imdbId,
+            siteTitle = siteTitle,
+            year = paSeason?.year?.take(4)?.toIntOrNull() ?: year,
+            season = season
+        )
+        val tmdbEps = tmdbSeason?.episodes
+
         val episodes = rows.entries
             .sortedWith(compareBy({ it.key }))
             .map { (ep, links) ->
                 val meta = paEpisodes?.get(ep.toString())
+                val tmeta = tmdbEps?.get(ep)
                 val download = links.filter { !WATCH_HOST.containsMatchIn(it.second) && !WATCH2_HOST.containsMatchIn(it.second) }
                     .map { it.second }
                 val watch = links.filter { WATCH_HOST.containsMatchIn(it.second) }.map { it.second }
@@ -380,12 +392,22 @@ class HDHub4uProvider : MainAPI() {
                     if (watch.isNotEmpty()) add(HubFile("Watch Online", watch))
                     if (watch2.isNotEmpty()) add(HubFile("Watch 2", watch2))
                 }
+                val description = buildString {
+                    tmeta?.airDate?.takeIf { it.isNotBlank() }?.let { append("Aired $it") }
+                    (tmeta?.overview ?: meta?.overview)?.takeIf { it.isNotBlank() }?.let {
+                        if (isNotEmpty()) append("\n\n")
+                        append(it)
+                    }
+                }
                 newEpisode(files.toJson()) {
                     this.season = season
                     this.episode = ep
-                    this.name = meta?.title?.takeIf { it.isNotBlank() } ?: "Episode $ep"
-                    this.description = meta?.overview?.takeIf { it.isNotBlank() }
-                    this.posterUrl = meta?.still
+                    this.name = tmeta?.name?.takeIf { it.isNotBlank() }
+                        ?: meta?.title?.takeIf { it.isNotBlank() }
+                        ?: "Episode $ep"
+                    this.description = description.ifBlank { null }
+                    this.posterUrl = tmeta?.stillPath?.takeIf { it.isNotBlank() }?.let { "https://image.tmdb.org/t/p/w500$it" }
+                        ?: meta?.still
                 }
             }
 
@@ -397,10 +419,10 @@ class HDHub4uProvider : MainAPI() {
             isMovie = false
         )
         return newTvSeriesLoadResponse(displayTitle(siteTitle), url, TvType.TvSeries, episodes) {
-            this.posterUrl = upscalePoster(series?.poster ?: play?.poster) ?: sitePoster
+            this.posterUrl = upscalePoster(series?.poster ?: play?.poster) ?: tmdbSeason?.poster ?: sitePoster
             this.backgroundPosterUrl = upscalePoster(series?.backdrop ?: play?.landscape) ?: art.backdrop
             this.logoUrl = art.logo
-            this.year = paSeason?.year?.take(4)?.toIntOrNull() ?: year
+            this.year = tmdbSeason?.year ?: paSeason?.year?.take(4)?.toIntOrNull() ?: year
             this.plot = series?.overview?.takeIf { it.isNotBlank() } ?: play?.overview?.takeIf { it.isNotBlank() } ?: sitePlot
             this.score = score
         }
@@ -528,6 +550,30 @@ data class TmdbImageItem(
 /** What TMDB adds to the details page: backdrop and logo. */
 data class TmdbArtwork(val id: Int?, val backdrop: String?, val logo: String?)
 
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class TmdbSeasonResponse(
+    @JsonProperty("air_date") val airDate: String? = null,
+    val name: String? = null,
+    @JsonProperty("poster_path") val posterPath: String? = null,
+    val episodes: List<TmdbEpisode>? = null,
+)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class TmdbEpisode(
+    @JsonProperty("episode_number") val episodeNumber: Int? = null,
+    val name: String? = null,
+    val overview: String? = null,
+    @JsonProperty("air_date") val airDate: String? = null,
+    @JsonProperty("still_path") val stillPath: String? = null,
+)
+
+/** What TMDB adds to a series: the season's air year, poster and episode meta. */
+data class TmdbSeasonData(
+    val year: Int? = null,
+    val poster: String? = null,
+    val episodes: Map<Int, TmdbEpisode> = emptyMap(),
+)
+
 /**
  * TMDB for HDHub4u.
  *
@@ -616,14 +662,48 @@ object Tmdb {
     ): TmdbArtwork {
         val kind = if (isMovie) "movie" else "tv"
         return try {
-            val id = tmdbId ?: findByImdb(imdbId, isMovie) ?: searchId(siteTitle, year, isMovie)
-            if (id == null) return TmdbArtwork(null, null, null)
+            val id = resolveId(tmdbId, imdbId, siteTitle, year, isMovie)
+                ?: return TmdbArtwork(null, null, null)
             val images = getJson<TmdbImagesResponse>("$API/$kind/$id/images?api_key=$KEY")
             TmdbArtwork(id, pickImage(images.backdrops, nullsFirst = true), pickImage(images.logos, nullsFirst = false))
         } catch (_: Exception) {
             TmdbArtwork(null, null, null)
         }
     }
+
+    /**
+     * TMDB season metadata: episode title / description / air date / still for
+     * the RIGHT season (the season number the site carries), plus the season's
+     * air year and poster. Returns null when the show cannot be resolved.
+     */
+    suspend fun seasonEpisodes(
+        tmdbId: Int?,
+        imdbId: String?,
+        siteTitle: String,
+        year: Int?,
+        season: Int
+    ): TmdbSeasonData? = try {
+        val id = resolveId(tmdbId, imdbId, siteTitle, year, isMovie = false) ?: return null
+        val res = getJson<TmdbSeasonResponse>("$API/tv/$id/season/$season?api_key=$KEY")
+        TmdbSeasonData(
+            year = res.airDate?.take(4)?.toIntOrNull(),
+            poster = res.posterPath?.takeIf { it.isNotBlank() }?.let { "$IMG$it" },
+            episodes = res.episodes.orEmpty()
+                .filter { (it.episodeNumber ?: 0) > 0 }
+                .associate { it.episodeNumber!! to it }
+        )
+    } catch (_: Exception) {
+        null
+    }
+
+    /** tmdb id from __PA_PLAY__, else /find by imdb id, else the title search. */
+    private suspend fun resolveId(
+        tmdbId: Int?,
+        imdbId: String?,
+        siteTitle: String,
+        year: Int?,
+        isMovie: Boolean
+    ): Int? = tmdbId ?: findByImdb(imdbId, isMovie) ?: searchId(siteTitle, year, isMovie)
 
     /** /find/<imdbId>?external_source=imdb_id -> first movie/tv result id. */
     private suspend fun findByImdb(imdbId: String?, isMovie: Boolean): Int? {
