@@ -43,14 +43,14 @@
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/FourKHDHub.cs3",
         "status": 1,
-        "version": 7,
+        "version": 8,
         "name": "FourKHDHub",
         "internalName": "FourKHDHub",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "4K-HDHub Movies and Series (all qualities, TMDB artwork + episode info)",
-        "fileSize": 66455,
+        "fileSize": 71178,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
         "language": "hi",
         "tvTypes": [
@@ -60,7 +60,7 @@
         ],
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/FourKHDHub/icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-d4d7bf875cbf48f4415ae5c5308cb5a870d81b29d9ab10e5f7e6b86a2c992b80"
+        "fileHash": "sha256-752bc6bbe8a825a3f95468478eeeffbb68d60ccc29fccd90b8610e98eb9f6059"
     },
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/HDPlay4u.cs3",
