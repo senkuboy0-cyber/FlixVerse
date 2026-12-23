@@ -84,7 +84,7 @@ internal fun sha256Hex(input: String): String =
         .joinToString("") { "%02x".format(it) }
 
 // ─────────────────────────────────────────────────────────────
-// Seal: the HDPlay4u / playdrive (PA player) stream lock.
+// Seal: the watch-online (PA player) stream lock.
 //
 // Every watch page embeds `window.__PA_PLAY__` where the playable URLs are
 // hidden in a sealed object `k = { v: 2, s: salt, c: check, m: maxNonce, b: blob }`:
@@ -97,8 +97,8 @@ internal fun sha256Hex(input: String): String =
 // 4. The patched string values are themselves sealed with a "pa!~" prefix:
 //    base64url decode, then XOR with the site seal key.
 //
-// Ported from the HDPlay4u extension; also used by the provider to read
-// __PA_PLAY__ / __PA_SERIES__ metadata (extractJson).
+// Also used by the provider to read __PA_PLAY__ / __PA_SERIES__ metadata
+// (extractJson).
 // ─────────────────────────────────────────────────────────────
 object Seal {
     private const val SECRET =
@@ -316,10 +316,15 @@ open class HubCloudExtractor : ExtractorApi() {
         private const val DEAD_PIXEL = "negn6f"
         private const val MEGA_API = "https://g.api.mega.co.nz/cs"
 
-        /** emits one link, deduping repeated urls inside the same page */
+        /**
+         * Emits one link, deduping repeated urls inside the same page.
+         * The name carries only the server name - Cloudstream renders the
+         * quality label itself from the [quality] int parsed out of the
+         * file name.
+         */
         internal suspend fun emit(
             server: String,
-            label: String,
+            fileName: String,
             url: String,
             referer: String?,
             seenUrls: MutableSet<String>,
@@ -328,8 +333,8 @@ open class HubCloudExtractor : ExtractorApi() {
         ) {
             if (!seenUrls.add(url)) return
             callback(
-                newExtractorLink(server, "$server · $label", url, ExtractorLinkType.VIDEO) {
-                    this.quality = getIndexQuality(label)
+                newExtractorLink(server, server, url, ExtractorLinkType.VIDEO) {
+                    this.quality = getIndexQuality(fileName)
                     if (referer != null) this.referer = referer
                     if (headers.isNotEmpty()) this.headers = headers
                 }
@@ -964,7 +969,7 @@ open class VidaraaExtractor : ExtractorApi() {
 
                 val title = tree.get("title")?.asText().orEmpty()
                 callback(
-                    newExtractorLink(name, "$name · ${qualityLabel(title).ifBlank { "Watch" }}", stream, ExtractorLinkType.M3U8) {
+                    newExtractorLink(name, name, stream, ExtractorLinkType.M3U8) {
                         this.quality = getIndexQuality(title)
                     }
                 )
@@ -1030,4 +1035,283 @@ open class HdPlayExtractor : ExtractorApi() {
 open class PlayDriveExtractor : HdPlayExtractor() {
     override var name = "PlayDrive"
     override var mainUrl = "playdrive.vip"
+}
+
+// ─────────────────────────────────────────────────────────────
+// StreamTape  (streamtape.cc/v/<id>/<file name>)
+//
+// The watch buttons of old series pages decode (greenmotors) straight into
+// streamtape /v/ links. The page hides the direct url in the classic
+// robotlink script:
+//   document.getElementById('norobotlink').innerHTML =
+//       '//st' + ('x....get_video?id=..&expires=..&ip=..&token=..').substring(1).substring(2);
+// get_video?..&dl=1 answers 302 with the tapecontent.net file (the token is
+// bound to the requesting ip, so it must be fetched on the device).
+// Quality comes from the file name in the /v/ url.
+// ─────────────────────────────────────────────────────────────
+
+open class StreamTapeExtractor : ExtractorApi() {
+    override var name = "StreamTape"
+    override var mainUrl = "streamtape.cc"
+    override val requiresReferer = false
+
+    override suspend fun getUrl(
+        url: String,
+        referer: String?,
+        subtitleCallback: (com.lagradost.cloudstream3.SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        try {
+            val page = app.get(url, headers = HubResolver.ua)
+            val html = page.text
+            val fileName = url.substringAfterLast('/')
+            val gv = Regex("""get_video\?id=[^'"]+""").find(html)?.value ?: return
+            val direct = "${getBaseUrl(page.url)}/${gv}&dl=1"
+            val final = resolveFinalUrl(direct, page.url) ?: return
+            if (final == direct || !final.startsWith("http")) return
+            HubCloudExtractor.emit(name, fileName, final, page.url, HashSet(), callback)
+        } catch (_: Exception) {
+            // nothing emitted
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────
+// HDStream4u  (hdstream4u.com/file/<code> - the "WATCH" iframe of movies)
+//
+// VidHide-style player: the jwplayer setup (with the m3u8 urls in
+// links.hls2 / links.hls4) is packed with the Dean Edwards base62 packer.
+// hls4 is a relative /stream/... master.m3u8 on the same host and needs the
+// file page as referer; hls2 is an absolute cdn url.
+// ─────────────────────────────────────────────────────────────
+
+open class HdStream4uExtractor : ExtractorApi() {
+    override var name = "HDStream4u"
+    override var mainUrl = "hdstream4u"
+    override val requiresReferer = false
+
+    override suspend fun getUrl(
+        url: String,
+        referer: String?,
+        subtitleCallback: (com.lagradost.cloudstream3.SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        try {
+            val page = app.get(url, headers = HubResolver.ua)
+            val html = page.text
+            val unpacked = unpackJs(html) ?: return
+            val hls4 = Regex(""""hls4"\s*:\s*"([^"]+)"""").find(unpacked)?.groupValues?.get(1)
+            val hls2 = Regex(""""hls2"\s*:\s*"([^"]+)"""").find(unpacked)?.groupValues?.get(1)
+            val stream = hls4?.takeIf { it.isNotBlank() }?.let {
+                if (it.startsWith("http")) it else getBaseUrl(page.url) + it
+            } ?: hls2?.takeIf { it.startsWith("http") } ?: return
+
+            val title = page.document.title().orEmpty()
+            callback(
+                newExtractorLink(name, name, stream, ExtractorLinkType.M3U8) {
+                    this.referer = page.url
+                    this.quality = getIndexQuality(title)
+                }
+            )
+        } catch (_: Exception) {
+            // nothing emitted
+        }
+    }
+}
+
+/**
+ * Unpacks a Dean Edwards base62 packed script
+ * (eval(function(p,a,c,k,e,d){...}('p',a,c,'k')); -> readable javascript).
+ */
+internal fun unpackJs(source: String): String? {
+    val m = Regex(
+        """eval\(function\(p,a,c,k,e,d\)\{.*?\}\((.*?)\)\)""",
+        setOf(RegexOption.DOT_MATCHES_ALL)
+    ).find(source) ?: return null
+
+    // split the four packer arguments at the top level, honoring quotes/escapes
+    val raw = m.groupValues[1]
+    val parts = mutableListOf<String>()
+    val buf = StringBuilder()
+    var inString = false
+    var quote = ' '
+    var escaped = false
+    for (ch in raw) {
+        if (inString) {
+            buf.append(ch)
+            if (escaped) escaped = false
+            else if (ch == '\\') escaped = true
+            else if (ch == quote) inString = false
+        } else when (ch) {
+            '\'', '"' -> {
+                inString = true
+                quote = ch
+                buf.append(ch)
+            }
+            ',' -> {
+                parts.add(buf.toString())
+                buf.clear()
+            }
+            else -> buf.append(ch)
+        }
+    }
+    parts.add(buf.toString())
+    if (parts.size < 4) return null
+
+    fun unquote(s: String): String {
+        val t = s.trim()
+        return when {
+            t.length >= 2 && t.startsWith('\'') && t.endsWith('\'') -> t.substring(1, t.length - 1)
+            t.length >= 2 && t.startsWith('"') && t.endsWith('"') -> t.substring(1, t.length - 1)
+            else -> t
+        }
+    }
+
+    val p = unquote(parts[0])
+    val a = parts[1].trim().toIntOrNull() ?: return null
+    val c = parts[2].trim().toIntOrNull() ?: return null
+    val k = unquote(parts[3]).split("|")
+
+    fun base62(n: Int): String {
+        if (n == 0) return "0"
+        val digits = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        var v = n
+        var out = ""
+        while (v > 0) {
+            out = digits[v % a] + out
+            v /= a
+        }
+        return out
+    }
+
+    var out = p
+    for (i in minOf(c, k.size) - 1 downTo 0) {
+        val word = k.getOrNull(i).orEmpty()
+        if (word.isBlank()) continue
+        val token = Regex.escape(base62(i))
+        out = Regex("""\b$token\b""").replace(out) { word }
+    }
+    return out
+}
+
+// ─────────────────────────────────────────────────────────────
+// TurboVid  (hubstream.art/#<code> + watchhd.upns.live/#<code> + turboembed)
+//
+// The "PLAYER-2" watch links. Flow:
+//   1. /api/public/resolve?file1=<code> (X-Forwarded-Host header) -> {url}
+//      pointing at turboembed.com/<code>
+//   2. turboembed /api/download/tiers?s=<code> -> quality tiers
+//   3. POST /api/download/ticket {s, t} -> ticket + wait_ms (server enforced)
+//   4. after the countdown POST /api/download/link {ticket} -> direct mp4
+//      (video/mp4 with range support)
+// ─────────────────────────────────────────────────────────────
+
+open class TurboVidExtractor : ExtractorApi() {
+    override var name = "TurboVid"
+    override var mainUrl = "hubstream"
+    override val requiresReferer = false
+
+    private val mapper = jacksonObjectMapper()
+
+    override suspend fun getUrl(
+        url: String,
+        referer: String?,
+        subtitleCallback: (com.lagradost.cloudstream3.SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        try {
+            // 1) resolve the #hash code -> turboembed watch url
+            val target: String = if (url.contains("turboembed", true)) {
+                url.substringBefore("#")
+            } else {
+                val code = url.substringAfter("#", "").trim()
+                if (code.isBlank()) return
+                val base = getBaseUrl(url)
+                val host = base.removePrefix("https://").removePrefix("http://")
+                val res = app.get(
+                    "$base/api/public/resolve",
+                    params = mapOf("file1" to code, "host" to host),
+                    headers = HubResolver.ua + mapOf("X-Forwarded-Host" to host),
+                    timeout = 30
+                )
+                runCatching { mapper.readTree(res.text).get("url")?.asText() }
+                    .getOrNull()?.takeIf { it.startsWith("http") } ?: return
+            }
+
+            // 2) turboembed tiers -> 3) ticket -> 4) link (per tier)
+            val tBase = getBaseUrl(target)
+            val fileCode = target.trimEnd('/').substringAfterLast('/')
+            val tiersRes = app.get(
+                "$tBase/api/download/tiers",
+                params = mapOf("s" to fileCode),
+                headers = HubResolver.ua,
+                referer = target,
+                timeout = 30
+            )
+            val tiers = runCatching {
+                mapper.readTree(tiersRes.text).get("data")?.get("tiers")
+            }.getOrNull() ?: return
+            if (!tiers.isArray || tiers.size() == 0) return
+
+            val seenUrls = HashSet<String>()
+            for (tier in tiers) {
+                val file = tier.get("file")?.asText() ?: continue
+                runCatching { resolveTier(tBase, target, fileCode, file, seenUrls, callback) }
+            }
+        } catch (_: Exception) {
+            // nothing emitted
+        }
+    }
+
+    private suspend fun resolveTier(
+        tBase: String,
+        pageUrl: String,
+        fileCode: String,
+        tierFile: String,
+        seenUrls: MutableSet<String>,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        val ticketRes = app.post(
+            "$tBase/api/download/ticket",
+            headers = HubResolver.ua + mapOf("Referer" to pageUrl),
+            json = mapOf("s" to fileCode, "t" to tierFile),
+            timeout = 30
+        )
+        val data = runCatching { mapper.readTree(ticketRes.text).get("data") }.getOrNull() ?: return
+        val ticket = data.get("ticket")?.asText() ?: return
+        var waitMs = data.get("wait_ms")?.asLong(0L) ?: 0L
+
+        // the countdown is enforced server side (425 too_early carries the
+        // remaining time), so wait it out and retry a few times
+        repeat(4) {
+            kotlinx.coroutines.delay(kotlin.math.max(waitMs, 0L) + 400L)
+            val linkRes = app.post(
+                "$tBase/api/download/link",
+                headers = HubResolver.ua + mapOf("Referer" to pageUrl),
+                json = mapOf("ticket" to ticket),
+                timeout = 30
+            )
+            val tree = runCatching { mapper.readTree(linkRes.text) }.getOrNull() ?: return
+            val link = tree.get("data")?.get("url")?.asText()
+            if (link != null && link.startsWith("http")) {
+                HubCloudExtractor.emit(name, tierFile, link, pageUrl, seenUrls, callback)
+                return
+            }
+            // too_early -> the error body carries the remaining wait
+            waitMs = tree.get("error")?.get("wait_ms")?.asLong(0L) ?: 0L
+            if (waitMs <= 0L) return
+        }
+    }
+}
+
+/** watchhd.upns.live pages use the same resolve api and the same chain. */
+open class WatchHdExtractor : TurboVidExtractor() {
+    override var name = "WatchHD"
+    override var mainUrl = "watchhd.upns.live"
+}
+
+/** play4u.org watch pages (same PA player family as hdplay4u.tv / playdrive.vip). */
+open class Play4uExtractor : HdPlayExtractor() {
+    override var name = "Play4u"
+    override var mainUrl = "play4u.org"
 }

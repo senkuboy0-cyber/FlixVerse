@@ -4,6 +4,7 @@ import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.fasterxml.jackson.databind.DeserializationFeature
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
+import com.fasterxml.jackson.module.kotlin.readValue
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.AppUtils.parseJson
 import com.lagradost.cloudstream3.utils.AppUtils.toJson
@@ -42,16 +43,25 @@ class HDHub4uProvider : MainAPI() {
         /** Every host a card/button link can point at that this extension can play. */
         private val TARGET_HOST = Regex(
             """(?i)(hubcloud\.|hubdrive\.|hubcdn\.|greenmotors\.|hblinks\.lol|gofile\.io""" +
-                """|vidaraa\.cc|ogbnequ\.store|hdplay4u\.tv|playdrive\.vip)"""
+                """|vidaraa\.cc|ogbnequ\.store|hdplay4u\.tv|playdrive\.vip|play4u\.org""" +
+                """|hdstream4u\.com|hubstream\.art|upns\.live|streamtape)"""
         )
 
-        /** Watch-online platforms (Seal / PA player family). */
-        private val WATCH_HOST = Regex("""(?i)(hdplay4u\.tv|playdrive\.vip)""")
+        /** watch-online platforms that serve __PA_PLAY__ / __PA_SERIES__ metadata. */
+        private val PA_HOST = Regex("""(?i)(hdplay4u\.tv|playdrive\.vip|play4u\.org)""")
+
+        /** Every iframe player (metadata only on the PA subset above). */
+        private val WATCH_HOST = Regex(
+            """(?i)(hdplay4u\.tv|playdrive\.vip|play4u\.org|hdstream4u\.com|hubstream\.art|upns\.live)"""
+        )
 
         /** Second watch server ("2" button). */
         private val WATCH2_HOST = Regex("""(?i)(vidaraa\.cc|ogbnequ\.store)""")
 
         private val EPISODE_TEXT = Regex("""(?i)ep?i?sode\s*[–—-]?\s*(\d+)""")
+
+        /** "E01 – Drive | Instant | Watch" style row of older series pages. */
+        private val E_ROW_TEXT = Regex("""(?i)(?:^|[\s|\-–—])E(\d{1,3})(?=$|[\s|\-–—])""")
 
         val headers = mapOf(
             "User-Agent" to "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
@@ -59,6 +69,33 @@ class HDHub4uProvider : MainAPI() {
 
         private val mapper = jacksonObjectMapper().apply {
             configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
+        }
+
+        /** material icon glyphs (private use area) leak into the h1 title text */
+        fun stripIcons(text: String): String =
+            text.replace(Regex("[\\uE000-\\uF8FF]"), " ")
+
+        /**
+         * "Friends Sex and Games (Season 1) WEB-DL [Hindi ...] | Full Series"
+         *   -> "Friends Sex and Games (Season 1)"
+         * Everything after the first (...) bracket (year or season) is cut;
+         * titles without a bracket are cut at the first quality marker / pipe.
+         */
+        fun displayTitle(rawTitle: String): String {
+            val t = stripIcons(rawTitle).trim()
+            val m = Regex("""^(.*?\((?:\d{4}|Season\s*[^)]+)\))""", RegexOption.IGNORE_CASE).find(t)
+            if (m != null) return m.groupValues[1].trim()
+            var cut = t
+            for (marker in listOf(
+                "WEB-DL", "WEBRip", "HDTC", "HDCam", "CAMRip", "HDRip", "BluRay",
+                "DS4K", "2160p", "1080p", "720p", "480p", "Full Movie", "Full Series", "ALL Episodes"
+            )) {
+                val i = Regex(Regex.escape(marker), RegexOption.IGNORE_CASE).find(cut)
+                if (i != null && i.range.first >= 2) cut = cut.substring(0, i.range.first)
+            }
+            cut = cut.substringBefore("|")
+            return cut.trim(' ', '.', ':', '-', '–', '—')
+                .ifBlank { t.substringBefore("|").trim() }
         }
 
         /** Poster-corner badge for mainpage and search cards: 4K / WEB / CAMHD / ... */
@@ -116,14 +153,15 @@ class HDHub4uProvider : MainAPI() {
         val a = selectFirst("figure a[href], a[href]") ?: return null
         val href = fixUrlNull(a.attr("href")) ?: return null
         val img = a.selectFirst("img")
-        val title = selectFirst("figcaption p")?.text()?.trim()?.ifBlank { null }
+        val rawTitle = selectFirst("figcaption p")?.text()?.trim()?.ifBlank { null }
             ?: img?.attr("alt")?.trim()?.ifBlank { null }
             ?: return null
+        val title = displayTitle(rawTitle)
         val poster = upscalePoster(img?.attr("src")?.ifBlank { null } ?: img?.attr("data-src"))
-        val year = Regex("""\((\d{4})\)""").find(title)?.groupValues?.get(1)?.toIntOrNull()
-        val quality = badge(title)
-        val isSeries = href.contains("all-episodes") ||
-            Regex("""(?i)\bseason\s*\d+""").containsMatchIn(title)
+        val year = Regex("""\((\d{4})\)""").find(rawTitle)?.groupValues?.get(1)?.toIntOrNull()
+        val quality = badge(rawTitle)
+        val isSeries = href.contains("all-episodes") || href.contains("full-series") ||
+            Regex("""(?i)\bseason\s*\d+""").containsMatchIn(rawTitle)
         return if (isSeries) {
             newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
                 this.posterUrl = poster
@@ -141,11 +179,13 @@ class HDHub4uProvider : MainAPI() {
 
     private fun TsDoc.toSearch(): SearchResponse? {
         val href = fixUrlNull(permalink ?: return null) ?: return null
-        val title = postTitle?.trim()?.ifBlank { null } ?: return null
+        val rawTitle = postTitle?.trim()?.ifBlank { null } ?: return null
+        val title = displayTitle(rawTitle)
         val poster = upscalePoster(postThumbnail)
-        val year = Regex("""\((\d{4})\)""").find(title)?.groupValues?.get(1)?.toIntOrNull()
-        val quality = badge(title)
-        return if (href.contains("all-episodes")) {
+        val year = Regex("""\((\d{4})\)""").find(rawTitle)?.groupValues?.get(1)?.toIntOrNull()
+        val quality = badge(rawTitle)
+        val isSeries = href.contains("all-episodes") || href.contains("full-series")
+        return if (isSeries) {
             newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
                 this.posterUrl = poster
                 this.year = year
@@ -164,8 +204,11 @@ class HDHub4uProvider : MainAPI() {
 
     override suspend fun load(url: String): LoadResponse {
         val doc = app.get(url, headers = headers).document
-        val siteTitle = doc.selectFirst("h1")?.text()?.trim()?.ifBlank { null }
-            ?: doc.selectFirst("title")?.text()?.trim().orEmpty()
+        // the h1 carries a leading material icon glyph (private use area char)
+        val siteTitle = stripIcons(
+            doc.selectFirst("h1")?.text()?.trim()?.ifBlank { null }
+                ?: doc.selectFirst("title")?.text()?.trim().orEmpty()
+        ).trim()
 
         // year: (YYYY) in the title -> ld+json datePublished
         val ldYear = doc.select("script[type=application/ld+json]").firstNotNullOfOrNull {
@@ -200,8 +243,11 @@ class HDHub4uProvider : MainAPI() {
             label to href
         }.distinctBy { it.second }
 
-        val isSeries = url.contains("all-episodes") ||
-            buttons.any { EPISODE_TEXT.containsMatchIn(it.first) } ||
+        val isSeries = url.contains("all-episodes") || url.contains("full-series") ||
+            buttons.any {
+                EPISODE_TEXT.containsMatchIn(it.first) || E_ROW_TEXT.containsMatchIn(it.first) ||
+                    it.second.contains("/ep-")
+            } ||
             Regex("""(?i)\bseason\s*\d+""").containsMatchIn(siteTitle)
 
         if (isSeries) {
@@ -239,8 +285,7 @@ class HDHub4uProvider : MainAPI() {
             year = year,
             isMovie = true
         )
-        val title = play?.title?.takeIf { it.isNotBlank() } ?: siteTitle
-        return newMovieLoadResponse(title, url, TvType.Movie, files.toJson()) {
+        return newMovieLoadResponse(displayTitle(siteTitle), url, TvType.Movie, files.toJson()) {
             this.posterUrl = upscalePoster(play?.poster ?: play?.thumbnail) ?: sitePoster
             this.backgroundPosterUrl = upscalePoster(play?.landscape) ?: art.backdrop
             this.logoUrl = art.logo
@@ -262,8 +307,17 @@ class HDHub4uProvider : MainAPI() {
         sitePoster: String?,
         year: Int?
     ): LoadResponse {
-        // group the links of every "EPiSODE N" h3 row
-        val rows = LinkedHashMap<Int, List<Pair<String, String>>>()
+        // episode rows, in page order:
+        //   "EPiSODE 8 | WATCH-1 | 2"          -> episode from the text
+        //   "E01 – Drive | Instant | Watch"    -> episode from the E01 text
+        //   "720p – Drive | Instant | WATCH"   -> episode from the /ep-N/ in the
+        //                                          watch url; the following
+        //   "1080p – Drive | Instant" row (no episode, no watch link) belongs
+        //   to the SAME episode and is merged into it
+        // season pack rows ("480p Pack [1.7GB]") before the first episode carry
+        // no episode and no watch link -> dropped
+        val rows = LinkedHashMap<Int, MutableList<Pair<String, String>>>()
+        var currentEp: Int? = null
         doc.select("h3").forEach { h ->
             val links = h.select("a[href]").mapNotNull { a ->
                 val href = fixUrlNull(a.attr("href")) ?: return@mapNotNull null
@@ -272,20 +326,34 @@ class HDHub4uProvider : MainAPI() {
                 label to href
             }
             if (links.isEmpty()) return@forEach
-            val ep = EPISODE_TEXT.find(h.text())?.groupValues?.get(1)?.toIntOrNull() ?: return@forEach
-            rows[ep] = links
+            val rowText = h.text()
+            val epFromText = EPISODE_TEXT.find(rowText)?.groupValues?.get(1)?.toIntOrNull()
+                ?: E_ROW_TEXT.find(rowText)?.groupValues?.get(1)?.toIntOrNull()
+            val epFromUrl = links.firstOrNull {
+                WATCH_HOST.containsMatchIn(it.second) || WATCH2_HOST.containsMatchIn(it.second)
+            }?.second?.let { Regex("""/ep-(\d+)/""").find(it)?.groupValues?.get(1)?.toIntOrNull() }
+            val ep = epFromText ?: epFromUrl
+            if (ep != null) {
+                currentEp = ep
+                rows.getOrPut(ep) { mutableListOf() }.addAll(links)
+            } else if (currentEp != null) {
+                rows[currentEp]!!.addAll(links)
+            }
         }
         // fallback: no h3 rows parsed but episode-numbered buttons exist
         if (rows.isEmpty()) {
             buttons.forEach { (label, href) ->
-                val ep = EPISODE_TEXT.find(label)?.groupValues?.get(1)?.toIntOrNull() ?: return@forEach
-                rows[ep] = listOf(label to href)
+                val ep = EPISODE_TEXT.find(label)?.groupValues?.get(1)?.toIntOrNull()
+                    ?: E_ROW_TEXT.find(label)?.groupValues?.get(1)?.toIntOrNull()
+                    ?: Regex("""/ep-(\d+)/""").find(href)?.groupValues?.get(1)?.toIntOrNull()
+                    ?: return@forEach
+                rows.getOrPut(ep) { mutableListOf() }.add(label to href)
             }
         }
 
         // watch-online metadata: one fetch gives the whole season (PA_SERIES)
-        val firstWatch = rows.values.flatten().firstOrNull { WATCH_HOST.containsMatchIn(it.second) }?.second
-            ?: buttons.firstOrNull { WATCH_HOST.containsMatchIn(it.second) }?.second
+        val firstWatch = rows.values.flatten().firstOrNull { PA_HOST.containsMatchIn(it.second) }?.second
+            ?: buttons.firstOrNull { PA_HOST.containsMatchIn(it.second) }?.second
         val series = firstWatch?.let { fetchSeries(it) }
         val play = firstWatch?.let { fetchPlay(it) }
 
@@ -326,8 +394,7 @@ class HDHub4uProvider : MainAPI() {
             year = paSeason?.year?.take(4)?.toIntOrNull() ?: year,
             isMovie = false
         )
-        val title = series?.title?.takeIf { it.isNotBlank() } ?: siteTitle
-        return newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
+        return newTvSeriesLoadResponse(displayTitle(siteTitle), url, TvType.TvSeries, episodes) {
             this.posterUrl = upscalePoster(series?.poster ?: play?.poster) ?: sitePoster
             this.backgroundPosterUrl = upscalePoster(series?.backdrop ?: play?.landscape) ?: art.backdrop
             this.logoUrl = art.logo
@@ -427,3 +494,182 @@ data class PaEpisodeRef(
     val overview: String? = null,
     val still: String? = null,
 )
+
+// ===================== TMDB (folded into this provider) =====================
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class TmdbSearchResponse(val results: List<TmdbSearchItem>? = null)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class TmdbSearchItem(
+    val id: Int? = null,
+    val title: String? = null,
+    val name: String? = null,
+    @JsonProperty("original_title") val originalTitle: String? = null,
+    @JsonProperty("original_name") val originalName: String? = null,
+    @JsonProperty("release_date") val releaseDate: String? = null,
+    @JsonProperty("first_air_date") val firstAirDate: String? = null,
+)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class TmdbImagesResponse(
+    val logos: List<TmdbImageItem>? = null,
+    val backdrops: List<TmdbImageItem>? = null,
+)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class TmdbImageItem(
+    @JsonProperty("file_path") val filePath: String? = null,
+    @JsonProperty("iso_639_1") val iso6391: String? = null,
+)
+
+/** What TMDB adds to the details page: backdrop and logo. */
+data class TmdbArtwork(val id: Int?, val backdrop: String?, val logo: String?)
+
+/**
+ * TMDB for HDHub4u.
+ *
+ * Resolution order (per spec):
+ *  1. A known TMDB id (from the watch-online page __PA_PLAY__.tmdb_id) is used
+ *     directly and no search happens.
+ *  2. Otherwise an IMDb id is resolved via /find?external_source=imdb_id.
+ *  3. Otherwise the title is searched:
+ *     - First with the year (primary_release_year / first_air_date_year),
+ *       then without the year when nothing came back.
+ *     - Only results whose name matches the title exactly (case ignored) are
+ *       accepted; a year match alone is never accepted.
+ *     - Pick from the exact-name results in this order:
+ *       exact year -> within +/- 1 year -> a single exact-name result -> nothing.
+ *
+ * Title cleaning is only for the TMDB query; the app always shows the cleaned
+ * site title (cut after the first bracket, see [displayTitle]). Stripped for
+ * the query: "(...)" and "[...]" groups, quality/source markers, everything
+ * after the (Year)/(Season N) block and after a pipe.
+ *
+ * Backdrop language order: no language -> en -> hi -> bn -> any. Logo:
+ * en -> no language -> hi -> bn -> any. SVG logos are never used.
+ */
+object Tmdb {
+    private const val API = "https://api.themoviedb.org/3"
+    private const val KEY = "1865f43a0549ca50d341dd9ab8b29f49"
+    private const val IMG = "https://image.tmdb.org/t/p/original"
+
+    private val mapper = jacksonObjectMapper().apply {
+        configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
+    }
+
+    private val QUALITY_MARKERS = listOf(
+        "WEB-DL", "WEB DL", "WEBDL", "WEBRip", "WEB-Rip", "WEB Rip", "HDTC", "HDCam", "CAMRip",
+        "HDRip", "HD-Rip", "BluRay", "BRRip", "DS4K", "2160p", "1080p", "720p", "576p", "480p",
+        "360p", "x264", "x265", "HEVC", "AV1", "10Bit", "Dual Audio", "Multi Audio",
+        "Full Movie", "ALL Episodes", "All Episodes", "Complete", "AMZN", "NF Series",
+        "PrimeVideo", "JioHotStar", "JioHotstar", "SonyLiV", "ZEE5", "Voot", "V3", "HQ-HDTC",
+        "HQ", "HDTS",
+    )
+
+    private fun norm(s: String?): String? =
+        s?.trim()?.replace(Regex("\\s+"), " ")?.lowercase()
+
+    private fun TmdbSearchItem.year(): Int? =
+        (releaseDate ?: firstAirDate)?.take(4)?.toIntOrNull()
+
+    private fun TmdbSearchItem.sameName(title: String): Boolean {
+        val t = norm(title)
+        return listOf(this.title, name, originalTitle, originalName).any { norm(it) == t }
+    }
+
+    /** Clean a site title for the TMDB query only. The app title stays untouched. */
+    fun searchTitle(siteTitle: String): String {
+        // "Name (2026) DS4K WEB-DL ..." / "Name (Season 5) WEB-DL ..." -> "Name"
+        var t = siteTitle
+        Regex("^(.*?)\\s*\\((?:\\d{4}|Season\\s*[^)]*)\\)", RegexOption.IGNORE_CASE)
+            .find(t)?.let { t = it.groupValues[1] }
+        // drop (...) and [...] groups
+        t = t.replace(Regex("\\([^)]*\\)|\\[[^]]*\\]"), " ")
+        // cut at every quality / source marker
+        for (marker in QUALITY_MARKERS) {
+            val i = Regex(Regex.escape(marker), RegexOption.IGNORE_CASE).find(t)
+            if (i != null && i.range.first >= 2) {
+                t = t.substring(0, i.range.first)
+            }
+        }
+        // cut after a pipe and trim separators
+        t = t.substringBefore("|")
+        return t.replace(Regex("\\s+"), " ").trim(' ', '.', ':', '-', '–', '—', '|').trim()
+            .ifBlank { siteTitle.substringBefore("|").trim() }
+    }
+
+    private suspend inline fun <reified T> getJson(url: String): T = mapper.readValue(app.get(url).text)
+
+    /** The (year, title) pair the site title carries, used for the year filter. */
+    fun yearOf(siteTitle: String): Int? =
+        Regex("\\((\\d{4})\\)").find(siteTitle)?.groupValues?.get(1)?.toIntOrNull()
+
+    suspend fun resolve(
+        tmdbId: Int?,
+        imdbId: String?,
+        siteTitle: String,
+        year: Int?,
+        isMovie: Boolean
+    ): TmdbArtwork {
+        val kind = if (isMovie) "movie" else "tv"
+        return try {
+            val id = tmdbId ?: findByImdb(imdbId, isMovie) ?: searchId(siteTitle, year, isMovie)
+            if (id == null) return TmdbArtwork(null, null, null)
+            val images = getJson<TmdbImagesResponse>("$API/$kind/$id/images?api_key=$KEY")
+            TmdbArtwork(id, pickImage(images.backdrops, nullsFirst = true), pickImage(images.logos, nullsFirst = false))
+        } catch (_: Exception) {
+            TmdbArtwork(null, null, null)
+        }
+    }
+
+    /** /find/<imdbId>?external_source=imdb_id -> first movie/tv result id. */
+    private suspend fun findByImdb(imdbId: String?, isMovie: Boolean): Int? {
+        if (imdbId.isNullOrBlank()) return null
+        return try {
+            val tree = mapper.readTree(
+                app.get("$API/find/$imdbId?api_key=$KEY&external_source=imdb_id").text
+            )
+            val key = if (isMovie) "movie_results" else "tv_results"
+            val arr = tree.get(key) ?: return null
+            (0 until arr.size()).mapNotNull { arr.get(it)?.get("id")?.asInt() }.firstOrNull()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** Title search with the spec rules (year first, exact name, year ladder). */
+    private suspend fun searchId(siteTitle: String, year: Int?, isMovie: Boolean): Int? {
+        val kind = if (isMovie) "movie" else "tv"
+        val title = searchTitle(siteTitle)
+        if (title.isBlank()) return null
+        val query = URLEncoder.encode(title, "UTF-8")
+        suspend fun results(extra: String): List<TmdbSearchItem> = try {
+            getJson<TmdbSearchResponse>("$API/search/$kind?api_key=$KEY&query=$query$extra")
+                .results.orEmpty().filter { it.id != null && it.sameName(title) }
+        } catch (_: Exception) {
+            emptyList()
+        }
+        val yearParam = if (isMovie) "primary_release_year" else "first_air_date_year"
+        // year first, then name only
+        val exact = (year?.let { results("&$yearParam=$it") }.orEmpty())
+            .ifEmpty { results("") }
+        if (exact.isEmpty()) return null
+
+        return year?.let { y ->
+            exact.firstOrNull { it.year() == y }?.id
+                ?: exact.firstOrNull { (it.year() ?: 0).let { r -> kotlin.math.abs(r - y) <= 1 } }?.id
+        } ?: exact.singleOrNull()?.id
+    }
+
+    /** language priority: backdrop null->en->hi->bn->any, logo en->null->hi->bn->any; never svg */
+    private fun pickImage(list: List<TmdbImageItem>?, nullsFirst: Boolean): String? {
+        val items = list.orEmpty()
+            .filter { !it.filePath.isNullOrBlank() && !it.filePath.endsWith(".svg", true) }
+        if (items.isEmpty()) return null
+        val order = if (nullsFirst) listOf(null, "en", "hi", "bn") else listOf("en", null, "hi", "bn")
+        val chosen = order.firstNotNullOfOrNull { l -> items.firstOrNull { it.iso6391 == l } }
+            ?: items.first()
+        return chosen.filePath?.let { "$IMG$it" }
+    }
+}

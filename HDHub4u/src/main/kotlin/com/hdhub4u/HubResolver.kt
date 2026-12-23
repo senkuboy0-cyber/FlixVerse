@@ -2,9 +2,13 @@ package com.hdhub4u
 
 import android.util.Base64
 import com.lagradost.cloudstream3.SubtitleFile
+import com.lagradost.cloudstream3.amap
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.loadExtractor
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 
 /**
  * Link discovery for HDHub4u download buttons. No extraction code lives here:
@@ -14,23 +18,36 @@ import com.lagradost.cloudstream3.utils.loadExtractor
  * Button chain:
  *   greenmotors.??/?id=<B64>  -> page stores s('o', payload) where
  *       payload = b64 -> b64 -> rot13 -> b64 -> JSON {w, l, o}
- *       JSON.o = b64(hblinks.lol/archives/<id>)
- *   hblinks.lol/archives/<id> -> page holds 2-3 links (HubCloud drive,
- *       HubDrive file, HubCDN file)
- *   hubdrive.blog/file/<id>   -> page holds the inner HubCloud drive link
+ *       JSON.o = b64(target url - an hblinks archive or a direct link)
+ *   hblinks.lol/archives/<id> -> page holds every quality of one episode
+ *       (2-4 entries: HubCloud box + HubDrive file pairs, HubDrive only,
+ *       HubCDN file)
+ *   hubdrive.blog/file/<id>   -> page holds the inner HubCloud link
+ *       (/drive/ or /box/ family)
  *
  * Dedup rules (spec):
- *   - a button with only a HubDrive url also yields the HubCloud drive inside it
- *   - when a directly-found HubCloud url equals the HubCloud url found inside a
- *     HubDrive page, the DIRECT HubCloud url is used (resolved once) and the
+ *   - a button with only a HubDrive url also yields the HubCloud drive/box
+ *     inside it
+ *   - when a directly-found HubCloud url equals the HubCloud url found inside
+ *     a HubDrive page, the DIRECT HubCloud url is used (resolved once) and the
  *     inner one is not dispatched again; HubDrive still yields its own direct
  *     video urls through its extractor
- *   - all targets are keyed by their drive/file id, so mirror TLDs of the same
- *     file resolve only once
+ *   - all targets are keyed by their drive/box/file id, so mirror TLDs of the
+ *     same file resolve only once
+ *
+ * Ordering + speed (spec):
+ *   - watch/iframe sources resolve FIRST, download sources after
+ *   - every phase runs its requests in parallel
  */
 object HubResolver {
     val ua = mapOf(
         "User-Agent" to "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+    )
+
+    /** stream players (iframes): resolve before the download hosts */
+    private val WATCH_HOST = Regex(
+        """(?i)(hdplay4u\.tv|playdrive\.vip|play4u\.org|hdstream4u\.com|hubstream\.art""" +
+            """|upns\.live|turboembed\.com|vidaraa\.cc|ogbnequ\.store|streamtape)"""
     )
 
     private fun b64(s: String): String {
@@ -49,15 +66,15 @@ object HubResolver {
         )
     }
 
-    /** stable key of a hubcloud / hubdrive / hubcdn target: its drive/file id */
+    /** stable key of a hubcloud / hubdrive / hubcdn target: its drive/box/file id */
     private fun targetKey(url: String): String {
         val id = Regex("""/(?:drive|file|box)/([A-Za-z0-9_-]+)""").find(url)?.groupValues?.get(1)
         val host = Regex("""https?://([^/]+)""").find(url)?.groupValues?.get(1)?.lowercase()
-            ?.substringBefore(".") // hubcloud.mov == hubcloud.wiki
+            ?.substringBefore(".") // hubcloud.mov == hubcloud.wiki == hubdrive.blog
         return if (id != null && host != null) "$host/$id" else url.trimEnd('/').lowercase()
     }
 
-    /** greenmotors page -> hblinks.lol/archives/<id> url (payload decode, no redirects followed). */
+    /** greenmotors page -> target url (payload decode, no mediator follow). */
     private suspend fun decodeGreen(url: String, mainUrl: String): String? {
         val body = app.get(url, headers = ua, referer = "$mainUrl/").text
         val o = Regex("""s\('o','([^']+)'""").find(body)?.groupValues?.get(1) ?: return null
@@ -68,29 +85,29 @@ object HubResolver {
         }.getOrNull()
     }
 
-    /** hblinks archive page -> the 2-3 download targets it holds. */
+    /** hblinks archive page -> every download target it holds (all qualities). */
     private suspend fun hblinksLinks(url: String): List<String> {
         val doc = app.get(url, headers = ua).document
         return doc.select("a[href]").mapNotNull { a ->
             val href = a.attr("abs:href").ifBlank { a.attr("href") }
             if (!href.startsWith("http")) return@mapNotNull null
-            // only the three known target families live on the archive page
+            // the archive page only links the known target families
             val ok = Regex("""(?i)(hubcloud\.|hubdrive\.|hubcdn\.)""").containsMatchIn(href)
             if (ok) href else null
         }.distinct()
     }
 
-    /** HubDrive file page -> the HubCloud drive url it links to. */
+    /** HubDrive file page -> the HubCloud drive/box url it links to. */
     private suspend fun hubDriveInnerCloud(url: String): String? {
         val doc = app.get(url, headers = ua).document
         return doc.select("a[href*=hubcloud]").mapNotNull { a ->
             a.attr("abs:href").ifBlank { a.attr("href") }
-        }.firstOrNull { Regex("""/drive/""").containsMatchIn(it) }
+        }.firstOrNull { Regex("""/drive/|/box/""").containsMatchIn(it) }
     }
 
     /**
      * Expands one button link into its real target urls.
-     * greenmotors -> hblinks -> targets; hblinks -> targets; anything else stays.
+     * greenmotors -> target (hblinks or direct); hblinks -> targets; else as-is.
      */
     suspend fun targets(link: String, mainUrl: String): List<String> = when {
         link.contains("greenmotors", true) ->
@@ -101,43 +118,51 @@ object HubResolver {
 
     /**
      * Resolves every link of one movie/episode with the dedup rules and
-     * dispatches the final targets to the registered extractors.
+     * dispatches the final targets to the registered extractors:
+     * watch/iframe sources first (in parallel), then the download hosts
+     * (in parallel).
      */
     suspend fun resolveAll(
         links: List<String>,
         mainUrl: String,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
-    ) {
-        // 1) expand every button (greenmotors/hblinks) into raw targets
-        val expanded = LinkedHashSet<String>()
-        links.distinct().forEach { link ->
-            runCatching { targets(link, mainUrl) }.getOrDefault(emptyList()).forEach { expanded.add(it) }
-        }
+    ) = coroutineScope {
+        // 1) expand every button in parallel
+        val expanded = links.distinct().amap { link ->
+            runCatching { targets(link, mainUrl) }.getOrDefault(emptyList())
+        }.flatten().distinct()
 
         // 2) split by family
         val directClouds = expanded.filter { Regex("""(?i)hubcloud\.""").containsMatchIn(it) }
         val hubDrives = expanded.filter { Regex("""(?i)hubdrive\.""").containsMatchIn(it) }
         val others = expanded.filterNot { it in directClouds || it in hubDrives }
 
-        // 3) HubDrive pages contribute their inner HubCloud drive unless the very
-        //    same drive is already present as a direct target (then the direct
-        //    url is used and the inner one is not dispatched again)
+        // 3) HubDrive pages contribute their inner HubCloud (drive or box)
+        //    unless the very same drive/box is already a direct target (then
+        //    the direct url is used and the inner one is not dispatched again)
         val directKeys = directClouds.map { targetKey(it) }.toSet()
-        val innerClouds = LinkedHashSet<String>()
-        hubDrives.forEach { drive ->
-            runCatching { hubDriveInnerCloud(drive) }.getOrNull()?.let { inner ->
-                if (targetKey(inner) !in directKeys) innerClouds.add(inner)
-            }
-        }
+        val innerClouds = hubDrives.amap { drive ->
+            runCatching { hubDriveInnerCloud(drive) }.getOrNull()
+                ?.takeIf { targetKey(it) !in directKeys }
+        }.filterNotNull().distinctBy { targetKey(it) }
 
-        // 4) dispatch everything exactly once (watch pages keep their own host)
-        val seenKeys = HashSet<String>()
-        (directClouds + innerClouds + hubDrives + others).forEach { target ->
-            if (!seenKeys.add(targetKey(target))) return@forEach
-            runCatching {
-                loadExtractor(target, "$mainUrl/", subtitleCallback, callback)
+        // 4) dispatch: watch/iframe sources first, then downloads - all parallel
+        val watchTargets = (others + innerClouds + hubDrives)
+            .filter { WATCH_HOST.containsMatchIn(it) }
+        val downloadTargets = (others + directClouds + innerClouds + hubDrives)
+            .filterNot { it in watchTargets }
+
+        val seenKeys: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+        val ordered = watchTargets + downloadTargets
+        val jobs = ordered.map { target ->
+            async {
+                if (!seenKeys.add(targetKey(target))) return@async
+                runCatching {
+                    loadExtractor(target, "$mainUrl/", subtitleCallback, callback)
+                }
             }
         }
+        jobs.awaitAll()
     }
 }
