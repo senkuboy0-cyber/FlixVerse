@@ -394,15 +394,6 @@ class HDHub4uProvider : MainAPI() {
         val series = firstWatch?.let { fetchSeries(it) }
         val play = firstWatch?.let { fetchPlay(it) }
 
-        // 4khdhub series button ("AVC | HEVC | AV1" / "4K | SDR | HDR | DV | HEVC"):
-        // its page lists every episode's download items - each episode gets its
-        // own links so playing episode N only resolves N's files
-        val fourkUrl = buttons.firstOrNull { Regex("""(?i)4khdhub\.""").containsMatchIn(it.second) }?.second
-        val fourkEps = fourkUrl?.let { fourkEpisodeLinks(it) }
-        fourkEps?.forEach { (ep, links) ->
-            rows.getOrPut(ep) { mutableListOf() }.addAll(links.map { "4K" to it })
-        }
-
         val season = Regex("""\(Season\s*(\d+)\)""", RegexOption.IGNORE_CASE).find(siteTitle)?.groupValues?.get(1)?.toIntOrNull()
             ?: firstWatch?.let { Regex("""/s-(\d+)""").find(it)?.groupValues?.get(1)?.toIntOrNull() }
             ?: series?.season
@@ -414,7 +405,9 @@ class HDHub4uProvider : MainAPI() {
         // still no episode rows: pack-based series ("Single Episode x264 Links"
         // with "480p EP – PACK" buttons) - the pack pages hold every episode's
         // file, the PA series page gives the episode list + per-episode watch
-        // urls (hdplay4u.tv/series/<imdb>/s-01/ep-NN)
+        // urls (hdplay4u.tv/series/<imdb>/s-01/ep-NN). Only episodes that
+        // exist on the site are built: pack file numbers win, and unaired PA
+        // entries (has != 1) never add an episode the site does not carry.
         if (rows.isEmpty()) {
             val packLinks = buttons.filter { it.second.contains("/packs/", true) }
                 .map { it.second }.distinct()
@@ -423,13 +416,29 @@ class HDHub4uProvider : MainAPI() {
                 .groupBy({ it.first }, { it.second })
                 .mapValues { (_, v) -> v.distinct() }
             val watchBase = firstWatch?.trimEnd('/')
-            val paNumbers = paEpisodes?.keys?.mapNotNull { it.toIntOrNull() }.orEmpty()
+            val paNumbers = if (packFiles.isEmpty()) {
+                paEpisodes?.entries
+                    ?.filter { it.value.has == null || it.value.has == 1 }
+                    ?.mapNotNull { it.key.toIntOrNull() }
+                    .orEmpty()
+            } else emptyList()
             (packFiles.keys + paNumbers).distinct().sorted().forEach { ep ->
                 val links = mutableListOf<Pair<String, String>>()
                 packFiles[ep]?.forEach { fileUrl -> links.add("Episode $ep" to fileUrl) }
                 watchBase?.let { links.add("Watch Online" to "$it/ep-" + "%02d".format(ep)) }
                 if (links.isNotEmpty()) rows.getOrPut(ep) { mutableListOf() }.addAll(links)
             }
+        }
+
+        // 4khdhub series button ("AVC | HEVC | AV1" / "4K | SDR | HDR | DV | HEVC"):
+        // its page lists every episode's download items. Links only ever MERGE
+        // into episodes the site itself carries - the 4khdhub page can list
+        // unaired episodes the hdhub4u page does not have, and those must not
+        // appear in the app.
+        val fourkUrl = buttons.firstOrNull { Regex("""(?i)4khdhub\.""").containsMatchIn(it.second) }?.second
+        val fourkEps = fourkUrl?.let { fourkEpisodeLinks(it) }
+        fourkEps?.forEach { (ep, links) ->
+            rows[ep]?.addAll(links.map { "4K" to it })
         }
 
         // TMDB episode metadata (title / description / air date / still) for
@@ -502,9 +511,19 @@ class HDHub4uProvider : MainAPI() {
 
     /**
      * 4khdhub series page -> episode number -> that episode's download links
-     * (hubcloud / hubdrive / greenmotors urls of every quality row).
+     * (hubcloud / hubdrive / greenmotors urls of every quality row). The .one
+     * and .lol tlds serve the same page; one can sit behind a challenge while
+     * the other answers, so the mirror is the retry.
      */
-    private suspend fun fourkEpisodeLinks(fourkUrl: String): Map<Int, List<String>> = runCatching {
+    private suspend fun fourkEpisodeLinks(fourkUrl: String): Map<Int, List<String>> {
+        val mirror = if (fourkUrl.contains(".one/", true)) fourkUrl.replace(".one/", ".lol/", ignoreCase = true)
+        else fourkUrl.replace(".lol/", ".one/", ignoreCase = true)
+        val first = runCatching { fourkParse(fourkUrl) }.getOrDefault(emptyMap())
+        return if (first.isNotEmpty()) first
+        else runCatching { fourkParse(mirror) }.getOrDefault(emptyMap())
+    }
+
+    private suspend fun fourkParse(fourkUrl: String): Map<Int, List<String>> = runCatching {
         val doc = app.get(fourkUrl, headers = HubResolver.ua).document
         val out = HashMap<Int, MutableList<String>>()
         doc.select("#episodes .season-item.episode-item").forEach { group ->
@@ -618,6 +637,8 @@ data class PaEpisodeRef(
     val runtime: Int? = null,
     val overview: String? = null,
     val still: String? = null,
+    /** 1 = the platform has a stream for this episode; 0/absent = unaired */
+    val has: Int? = null,
 )
 
 // ===================== TMDB (folded into this provider) =====================

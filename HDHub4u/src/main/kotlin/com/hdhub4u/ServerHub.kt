@@ -16,11 +16,11 @@ import kotlinx.coroutines.delay
 //   Watch Online        -> /watch/<code> page embeds streamSrc (streamSrc1/2)
 //   Instant Download    -> reqinstant...&api=1 -> {"finalUrl"} -> googleusercontent link
 //   Turbo Download (R2) -> multidownload signed url, 302s to itself +action=download
-//   GDbazar Mirror      -> gdbazar /file/<code> warm-up -> /video/<code> once cached
+//   GDbazar Mirror      -> gdbazar /watch/<code> page -> __gdWcUrl r2u stream
+//   GDFlix Mirror       -> GDFlix file page -> its own extractor (short titles)
 //   VikingFile Mirror   -> Turnstile-protected, WebView captures the media request
 //   Pixeldrain Mirror   -> 302 to pixeldrain.com/u/<id> -> /api/file/<id>?download
 //   FilePress Mirror    -> filebee 301-hops to the current deployment -> Filepress extractor
-//   GDFlix Mirror       -> intentionally skipped (requested)
 // Link name format: "Multicloudlinks [source] [quality]"
 // ─────────────────────────────────────────────────────────────
 
@@ -96,9 +96,6 @@ open class MultiCloudLinksBase : ExtractorApi() {
 
             for ((text, link) in buttons) {
                 when {
-                    // explicitly excluded by request
-                    text.contains("GDFlix", ignoreCase = true) -> continue
-
                     text.contains("Watch Online", ignoreCase = true) || link.contains("/watch/") ->
                         resolveWatch(link) { emit(it, "watch") }
 
@@ -111,6 +108,9 @@ open class MultiCloudLinksBase : ExtractorApi() {
 
                     text.contains("GDbazar", ignoreCase = true) || link.contains("gdbazar.") ->
                         resolveGdbazar(link) { emit(it, "gdbazar") }
+
+                    text.contains("GDFlix", ignoreCase = true) || link.contains("gdflix.") ->
+                        Gdflix().getUrl(link, url, subtitleCallback, callback)
 
                     text.contains("Viking", ignoreCase = true) || link.contains("viking.") ->
                         resolveViking(link) { emit(it, "viking") }
@@ -153,37 +153,14 @@ open class MultiCloudLinksBase : ExtractorApi() {
     }
 
     /**
-     * gdbazar.xyz/file/<code> - /video/<code> answers 202 text/html while the server is
-     * still caching the file, and 200 video streams once ready. /wn/<code>?status=1 reports
-     * progress; the same warm-up request also starts the cache job.
+     * gdbazar /file/<code> -> the watch player page (/watch/<code>) whose
+     * Artplayer config holds the direct stream:
+     *   url: window.__gdWcUrl || "https:\/\/r2u.gdbazar.live\/d\/<id>?...&action=watch"
+     * The r2u url 302s onto a signed R2 file (video/mp4, range support).
      */
     private suspend fun resolveGdbazar(link: String, emit: suspend (String) -> Unit) {
         runCatching {
-            val base = getBaseUrl(link)
-            val code = link.trimEnd('/').substringAfterLast('/')
-
-            // warm the session (cookies) and trigger the server-side cache job
-            app.get("$base/file/$code")
-
-            runCatching {
-                val res = app.head("$base/video/$code", allowRedirects = false)
-                val type = (res.headers["Content-Type"] ?: res.headers["content-type"]).orEmpty()
-                if (type.startsWith("video/") || type.contains("matroska")) {
-                    emit("$base/video/$code")
-                    return
-                }
-            }
-
-            // cold cache: poll the same status endpoint the /wn/ page uses (~56s budget)
-            repeat(7) {
-                delay(8000)
-                val body = runCatching { app.get("$base/wn/$code?status=1").text }.getOrNull()
-                    ?: return@repeat
-                if (body.contains("\"ready\":true") || body.contains("\"ready\": true")) {
-                    emit("$base/video/$code")
-                    return
-                }
-            }
+            gdbazarStreamUrl(link)?.let { emit(it) }
         }
     }
 
@@ -235,12 +212,28 @@ open class MultiCloudLinksBase : ExtractorApi() {
 class Multicloudlinks : MultiCloudLinksBase()
 
 // ─────────────────────────────────────────────────────────────
-// GDbazar  (gdbazar.xyz/file/<code>, also reached through the
+// GDbazar  (new.gdbazar.com/file/<code>, also reached through the
 // multicloudlinks GDbazar Mirror button)
-// /video/<code> answers 202 while the server caches the file and
-// streams it once ready; /wn/<code>?status=1 reports the progress
-// and kicks the cache job off.
+// /video/<code> no longer streams - it 302s to the player page.
+// /watch/<code> renders an Artplayer whose source is
+//   url: window.__gdWcUrl || "https:\/\/r2u.gdbazar.live\/d\/<id>?...&action=watch"
+// and that r2u url 302s onto a signed R2 file (video/mp4 with range
+// support, ~3h expiry, no referer needed).
 // ─────────────────────────────────────────────────────────────
+
+internal suspend fun gdbazarStreamUrl(url: String): String? {
+    val base = getBaseUrl(url)
+    val code = url.trimEnd('/').substringAfterLast('/')
+    // warm the session (cookies); both /file/ and /watch/ set them
+    runCatching { app.get("$base/file/$code") }
+    val html = runCatching {
+        app.get("$base/watch/$code", headers = mapOf("Referer" to "$base/file/$code")).text
+    }.getOrNull() ?: return null
+    return Regex("""window\.__gdWcUrl\s*=\s*["']([^"']+)["']""").find(html)?.groupValues?.get(1)
+        ?: Regex("""url:\s*window\.__gdWcUrl\s*\|\|\s*["']([^"']+)["']""").find(html)
+            ?.groupValues?.get(1)?.replace("\\/", "/")
+        ?.takeIf { it.startsWith("http") }
+}
 
 open class GdbazarBase : ExtractorApi() {
     override var name = "GDbazar"
@@ -254,48 +247,119 @@ open class GdbazarBase : ExtractorApi() {
         callback: (ExtractorLink) -> Unit
     ) {
         try {
-            val base = getBaseUrl(url)
-            val code = url.trimEnd('/').substringAfterLast('/')
-
-            // warm the session (cookies) and trigger the server-side cache job
-            app.get("$base/file/$code")
-
-            val quality = getIndexQuality(url)
-
-            runCatching {
-                val res = app.head("$base/video/$code", allowRedirects = false)
-                val type = (res.headers["Content-Type"] ?: res.headers["content-type"]).orEmpty()
-                if (type.startsWith("video/") || type.contains("matroska")) {
-                    emit("$base/video/$code", quality, callback)
-                    return
+            val stream = gdbazarStreamUrl(url) ?: return
+            val fileName = url.trimEnd('/').substringAfterLast('/')
+            callback.invoke(
+                newExtractorLink("GDbazar", "GDbazar", stream, ExtractorLinkType.VIDEO) {
+                    this.quality = getIndexQuality(stream)
                 }
-            }
-
-            // cold cache: poll the same status endpoint the /wn/ page uses (~56s budget)
-            repeat(7) {
-                delay(8000)
-                val body = runCatching { app.get("$base/wn/$code?status=1").text }.getOrNull()
-                    ?: return@repeat
-                if (body.contains("\"ready\":true") || body.contains("\"ready\": true")) {
-                    emit("$base/video/$code", quality, callback)
-                    return
-                }
-            }
+            )
         } catch (_: Exception) {
             // nothing emitted
         }
     }
-
-    private suspend fun emit(link: String, quality: Int, callback: (ExtractorLink) -> Unit) {
-        callback.invoke(
-            newExtractorLink("GDbazar", "GDbazar", link, ExtractorLinkType.VIDEO) {
-                this.quality = quality
-            }
-        )
-    }
 }
 
 class Gdbazar : GdbazarBase()
+
+// ─────────────────────────────────────────────────────────────
+// GDFlix  (new10.gdflix.io, gdflix.vip, gdflix.net, ...)
+// File page: bootstrap list ("Name : ...", "Size : ... | Views : ...")
+// + buttons: DIRECT SERVER [MGT], CLOUD DOWNLOAD (R2),
+// FAST CLOUD / ZIPDISK (+ .zip trim), PixelDrain, GoFile, FSL.
+// Titles stay short ("Gdflix [server]") - the file name only feeds
+// the quality tag, Cloudstream renders the quality label itself.
+// ─────────────────────────────────────────────────────────────
+
+open class GdflixBase : ExtractorApi() {
+    override var name = "Gdflix"
+    override var mainUrl = "gdflix"
+    override val requiresReferer = false
+
+    override suspend fun getUrl(
+        url: String,
+        referer: String?,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        runCatching { extractGdflixLinks(url, app.get(url).document, subtitleCallback, callback) }
+    }
+}
+
+class Gdflix : GdflixBase()
+
+private suspend fun extractGdflixLinks(
+    url: String,
+    doc: org.jsoup.nodes.Document,
+    subtitleCallback: (SubtitleFile) -> Unit,
+    callback: (ExtractorLink) -> Unit
+) {
+    val base = getBaseUrl(url)
+    val fileName = doc.select("ul > li.list-group-item:contains(Name)").text()
+        .substringAfter("Name : ").trim()
+    val quality = getIndexQuality(fileName)
+
+    // skip exact duplicates (the same anchor can match two selectors below)
+    val emitted = mutableSetOf<String>()
+
+    suspend fun emit(link: String, server: String) {
+        if (!emitted.add("$server|$link")) return
+        callback.invoke(
+            newExtractorLink("Gdflix", "Gdflix [$server]", link, ExtractorLinkType.VIDEO) {
+                this.quality = quality
+                this.headers = mapOf("Referer" to base)
+            }
+        )
+    }
+
+    for (anchor in doc.select("a[href]")) {
+        val text = anchor.text().trim()
+        val link = anchor.attr("href").trim()
+        if (link.isBlank() || text.isBlank()) continue
+        val abs = if (link.startsWith("http")) link else "$base$link"
+
+        when {
+            // direct file link (the file name with extension is part of the path)
+            text.contains("DIRECT SERVER", ignoreCase = true) -> emit(abs, "direct")
+
+            // signed R2 redirect - resolve it to the real storage url
+            text.contains("CLOUD DOWNLOAD", ignoreCase = true) -> {
+                emit(resolveFinalUrl(abs) ?: abs, "cloud")
+            }
+
+            // FAST CLOUD / ZIPDISK landing page -> the real link ends in ".zip"
+            // (optionally followed by "?bytes=<size>"); stripping ".zip" yields the stream
+            text.contains("FAST CLOUD", ignoreCase = true) ||
+                text.contains("ZIPDISK", ignoreCase = true) ||
+                abs.contains("/cflare/", ignoreCase = true) -> {
+                runCatching {
+                    val page = app.get(abs).document
+                    for (a in page.select("a.btn-success, div.card-body a")) {
+                        val dlink = a.attr("href").trim()
+                            .replace(Regex("""\.zip(?=\?|$)""", RegexOption.IGNORE_CASE), "")
+                        if (dlink.startsWith("http")) emit(dlink.replace(" ", "%20"), "fast cloud")
+                    }
+                }
+            }
+
+            text.contains("FSL", ignoreCase = true) -> emit(abs, "fsl")
+
+            // pixeldrain.com / pixeldrain.dev/u/<id> -> the download API lives on the same host
+            link.contains("pixeldra", ignoreCase = true) -> {
+                val pid = link.trimEnd('/').substringAfterLast('/')
+                val host = getBaseUrl(link)
+                if (pid.isNotBlank() && host.startsWith("http")) {
+                    emit("$host/api/file/$pid?download", "pixeldrain")
+                }
+            }
+
+            // GoFile mirrors (goflix.sbs/en/mirror/... or gofile.io/d/...) -> registered extractors
+            text.contains("GoFile", ignoreCase = true) || link.contains("gofile", ignoreCase = true) -> {
+                runCatching { com.lagradost.cloudstream3.utils.loadExtractor(abs, url, subtitleCallback, callback) }
+            }
+        }
+    }
+}
 
 // ─────────────────────────────────────────────────────────────
 // Filepress / FileBee  (filepress.lat, filepress.link, filebee.live, ...)

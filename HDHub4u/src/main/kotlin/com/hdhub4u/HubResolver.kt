@@ -93,9 +93,9 @@ object HubResolver {
             val href = a.attr("abs:href").ifBlank { a.attr("href") }
             if (!href.startsWith("http")) return@mapNotNull null
             // the archive page links the known target families, including the
-            // mirror platform pages (multicloudlinks view / gdbazar / filepress)
+            // mirror platform pages (multicloudlinks view / gdbazar / filepress / gdflix)
             val ok = Regex(
-                """(?i)(hubcloud\.|hubdrive\.|hubcdn\.|multicloudlinks\.|gdbazar\.|filepress\.|filebee\.)"""
+                """(?i)(hubcloud\.|hubdrive\.|hubcdn\.|multicloudlinks\.|gdbazar\.|filepress\.|filebee\.|gdflix\.)"""
             ).containsMatchIn(href)
             if (ok) href else null
         }.distinct()
@@ -164,7 +164,14 @@ object HubResolver {
         suspend fun dispatch(target: String) {
             if (!seenKeys.add(targetKey(target))) return
             runCatching {
-                loadExtractor(target, "$mainUrl/", subtitleCallback, callback)
+                // multicloudlinks hands out per-file subdomains (new3., viking.,
+                // pixeldra., ...) that no loadExtractor prefix can match, so the
+                // page url is resolved by the extractor class directly
+                if (Regex("""(?i)multicloudlinks\.""").containsMatchIn(target)) {
+                    Multicloudlinks().getUrl(target, "$mainUrl/", subtitleCallback, callback)
+                } else {
+                    loadExtractor(target, "$mainUrl/", subtitleCallback, callback)
+                }
             }
         }
         watchTargets.map { target -> async { dispatch(target) } }.awaitAll()

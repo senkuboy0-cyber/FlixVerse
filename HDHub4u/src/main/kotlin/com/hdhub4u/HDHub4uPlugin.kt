@@ -27,7 +27,8 @@ class HDHub4uPlugin : Plugin() {
         // mirror platform pages reached through hblinks archives and watch
         // buttons of newer posts
         registerExtractorAPI(Multicloudlinks()) // multicloudlinks.* view + watch pages
-        registerExtractorAPI(Gdbazar())     // gdbazar.* mirror files
+        registerExtractorAPI(Gdbazar())     // gdbazar.* watch player streams
+        registerExtractorAPI(Gdflix())      // gdflix.* file pages
         registerExtractorAPI(Filepress())   // filepress.* SPA files
         registerExtractorAPI(FileBee())     // filebee.* (same platform)
         registerExtractorAPI(Hub4k())       // 4khdhub.* movie / series pages
