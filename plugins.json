@@ -65,14 +65,14 @@
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/HDHub4u.cs3",
         "status": 1,
-        "version": 2,
+        "version": 3,
         "name": "HDHub4u",
         "internalName": "HDHub4u",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "HDHub4u Movies and Series (all qualities, TMDB artwork, HubCloud/HubDrive/HubCdn/Gofile/Vidaraa servers)",
-        "fileSize": 117422,
+        "fileSize": 118281,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
         "language": "hi",
         "tvTypes": [
@@ -81,7 +81,7 @@
         ],
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/HDHub4u/icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-0a5d4707c1bdbc2c671e8132f06053f0c0b03fef64d9e012cd5de825a9439eaa"
+        "fileHash": "sha256-4b333466af258fa98ac14c6ccfc6f8bd0d8cd67741e956042a7a83a009dad84c"
     },
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/HDPlay4u.cs3",
