@@ -4,7 +4,6 @@ import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.USER_AGENT
 import com.lagradost.cloudstream3.amap
 import com.lagradost.cloudstream3.app
-import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.ExtractorApi
 import com.lagradost.cloudstream3.utils.ExtractorLink
@@ -13,7 +12,6 @@ import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.getQualityFromName
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import org.json.JSONObject
-import java.net.URI
 
 // ─────────────────────────────────────────────────────────────
 // HDMovie2 player infrastructure.
@@ -31,7 +29,7 @@ import java.net.URI
 //   measurement), so the iframe is run in a WebView and the first
 //   .m3u8 request the player makes is captured.
 //
-// AbyssPlayer (player.abyssplayer.com/<slug>)
+// AbyssPlayer (cxhxx.com/?v=<slug> - "Ultra Stream 2" buttons)
 //   The iframe page embeds `const datas = "<b64>"` holding a latin-1 JSON
 //   record {slug, md5_id, user_id, media, config, danmu}. The media field
 //   is AES-256-CTR encrypted: key = md5("user_id:slug:md5_id") hex chars
@@ -45,14 +43,6 @@ import java.net.URI
 //   makes instead. The static decrypt is kept as the metadata source
 //   (labels, qualities, subtitle slugs).
 // ─────────────────────────────────────────────────────────────
-
-/** scheme + host of a url, falls back to the input on parse errors */
-fun getBaseUrl(url: String): String = try {
-    val uri = URI(url)
-    "${uri.scheme}://${uri.host}"
-} catch (_: Exception) {
-    url
-}
 
 /** hdmovie2 player pages are plain Wordpress templates; no cloudflare wall observed */
 private fun playerHeaders(referer: String): Map<String, String> = mapOf(
@@ -144,12 +134,12 @@ class Hdm2PlayerExtractor : ExtractorApi() {
 }
 
 // ─────────────────────────────────────────────────────────────
-// AbyssPlayer  (player.abyssplayer.com/<slug>)
+// AbyssPlayer  (cxhxx.com/?v=<slug> - the "Ultra Stream 2" button)
 // ─────────────────────────────────────────────────────────────
 
 class AbyssPlayerExtractor : ExtractorApi() {
     override var name = "AbyssPlayer"
-    override var mainUrl = "https://player.abyssplayer.com"
+    override var mainUrl = "https://cxhxx.com"
     override val requiresReferer = false
 
     override suspend fun getUrl(

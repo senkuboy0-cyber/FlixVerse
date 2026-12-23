@@ -12,7 +12,7 @@ class HDMovie2Plugin : Plugin() {
 
         // Stream player extractors:
         // hdm2-player (newhdmovie2.cz/hdm2-player/<slug>) JWPlayer handshake
-        // AbyssPlayer (player.abyssplayer.com/<slug>) sealed mp4 sources
+        // AbyssPlayer (cxhxx.com/?v=<slug>) sealed mp4 sources
         registerExtractorAPI(Hdm2PlayerExtractor())
         registerExtractorAPI(AbyssPlayerExtractor())
     }
