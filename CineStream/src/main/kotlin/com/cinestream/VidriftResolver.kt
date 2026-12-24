@@ -74,6 +74,7 @@ object VidriftResolver {
         val name: String?,      // language variant: "Tamil", "Hindi", "Multi-audio", "Orion · Hindi", ...
         val url: String?,       // direct stream url (may be relative for same-origin proxies)
         val proxyUrl: String?,  // proxy url used when the direct one is empty
+        val provider: String?,  // display name of the serving provider, e.g. "Lyra"
         val type: String?       // "hls" | "mp4"
     )
 
@@ -207,7 +208,7 @@ object VidriftResolver {
             source = obj.str("source"),
             maxRes = obj.optInt("maxRes", 0).takeIf { it > 0 },
             streams = obj.optJSONArray("streams").ofObjects().map { s ->
-                Stream(s.str("name"), s.str("url"), s.str("proxyUrl"), s.str("type"))
+                Stream(s.str("name"), s.str("url"), s.str("proxyUrl"), s.str("provider"), s.str("type"))
             },
             subtitles = obj.optJSONArray("subtitles").subTracks()
         )
