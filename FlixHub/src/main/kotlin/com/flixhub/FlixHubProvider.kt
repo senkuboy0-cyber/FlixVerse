@@ -258,7 +258,7 @@ class FlixHubProvider : MainAPI() {
             if (url.isNullOrBlank() || !url.startsWith("http")) return
             if (!seenSubs.add(url)) return
             subtitleCallback(
-                SubtitleFile(label?.trim()?.takeIf { it.isNotEmpty() } ?: "Subtitles", url) {
+                newSubtitleFile(label?.trim()?.takeIf { it.isNotEmpty() } ?: "Subtitles", url) {
                     // vidrift's /api/subtitles is behind the same WAF: 403 without a browser UA (verified live)
                     this.headers = if (url.startsWith(VidriftResolver.EMBED)) {
                         mapOf(
