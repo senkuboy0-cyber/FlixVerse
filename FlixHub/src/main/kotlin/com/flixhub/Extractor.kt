@@ -560,7 +560,7 @@ class HDPlay4U : ExtractorApi() {
             callback(
                 newExtractorLink(source = name, name = def.first, url = link, type = ExtractorLinkType.M3U8) {
                     this.referer = "$mainUrl/"
-                    this.quality = NetOutResolver.qualityFromUrl(link) ?: Qualities.Unknown.value
+                    this.quality = getQualityFromName(NetOutResolver.qualityFromUrl(link) ?: "")
                     this.headers = mapOf("User-Agent" to VidriftResolver.BROWSER_UA)
                 }
             )
