@@ -254,19 +254,25 @@ class FlixHubProvider : MainAPI() {
         val episode = (payload.episode ?: 1).coerceAtLeast(1)
 
         val seenSubs = java.util.Collections.synchronizedSet(HashSet<String>())
-        fun pushSub(label: String?, url: String?) {
+        // suspend: the subtitle builder that carries headers is itself suspend
+        suspend fun pushSub(label: String?, url: String?) {
             if (url.isNullOrBlank() || !url.startsWith("http")) return
             if (!seenSubs.add(url)) return
             // vidrift's /api/subtitles is behind the same WAF: 403 without a browser UA (verified live)
-            val headers = if (url.startsWith(VidriftResolver.EMBED)) {
-                mapOf(
-                    "User-Agent" to VidriftResolver.BROWSER_UA,
-                    "Referer" to "${VidriftResolver.EMBED}/"
-                )
-            } else null
             subtitleCallback(
-                SubtitleFile(label?.trim()?.takeIf { it.isNotEmpty() } ?: "Subtitles", url, headers)
+                newSubtitleFile(label?.trim()?.takeIf { it.isNotEmpty() } ?: "Subtitles", url) {
+                    this.headers = if (url.startsWith(VidriftResolver.EMBED)) {
+                        mapOf(
+                            "User-Agent" to VidriftResolver.BROWSER_UA,
+                            "Referer" to "${VidriftResolver.EMBED}/"
+                        )
+                    } else null
+                }
             )
+        }
+        // extractor callbacks hand over finished subtitle files - forward with dedup
+        val subSink: (SubtitleFile) -> Unit = { sub ->
+            if (seenSubs.add(sub.url)) subtitleCallback(sub)
         }
 
         val seenUrls = java.util.Collections.synchronizedSet(HashSet<String>())
@@ -337,7 +343,6 @@ class FlixHubProvider : MainAPI() {
 
         // 3) VersePlay: every platform button on the wrapper page
         runCatching {
-            val subSink = { sub: SubtitleFile -> pushSub(sub.label, sub.url) }
             val linkSink = { link: ExtractorLink ->
                 if (seenUrls.add(link.url)) callback(link)
             }
