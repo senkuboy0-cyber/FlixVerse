@@ -15,11 +15,13 @@ import java.net.URLEncoder
 /** One playable entry on an HDHub4u page (a movie download button / one episode). */
 data class HubFile(
     val label: String = "",
-    val links: List<String> = emptyList()
+    val links: List<String> = emptyList(),
+    /** series only: the episode this entry belongs to (routes 4KHdHub per-episode) */
+    val episode: Int? = null
 )
 
 class HDHub4uProvider : MainAPI() {
-    override var mainUrl = "https://new18.hdhub4u.cl"
+    override var mainUrl = "https://new19.hdhub4u.cl"
     override var name = "HDHub4u"
     override var lang = "hi"
     override val hasMainPage = true
@@ -43,17 +45,17 @@ class HDHub4uProvider : MainAPI() {
         /** Every host a card/button link can point at that this extension can play. */
         private val TARGET_HOST = Regex(
             """(?i)(hubcloud\.|hubdrive\.|hubcdn\.|greenmotors\.|hblinks\.lol|gofile\.io""" +
-                """|vidaraa\.cc|ogbnequ\.store|hdplay4u\.tv|playdrive\.vip|play4u\.org""" +
+                """|vidaraa\.cc|ogbnequ\.store|hdplay4u\.|playdrive\.vip|play4u\.org""" +
                 """|hdstream4u\.com|hubstream\.art|upns\.live|streamtape|multicloudlinks\.""" +
                 """|4khdhub\.)"""
         )
 
         /** watch-online platforms that serve __PA_PLAY__ / __PA_SERIES__ metadata. */
-        private val PA_HOST = Regex("""(?i)(hdplay4u\.tv|playdrive\.vip|play4u\.org)""")
+        private val PA_HOST = Regex("""(?i)(hdplay4u\.|playdrive\.vip|play4u\.org)""")
 
         /** Every iframe player (metadata only on the PA subset above). */
         private val WATCH_HOST = Regex(
-            """(?i)(hdplay4u\.tv|playdrive\.vip|play4u\.org|hdstream4u\.com|hubstream\.art|upns\.live)"""
+            """(?i)(hdplay4u\.|playdrive\.vip|play4u\.org|hdstream4u\.com|hubstream\.art|upns\.live)"""
         )
 
         /** Second watch server ("2" button). */
@@ -285,13 +287,19 @@ class HDHub4uProvider : MainAPI() {
         // Watch-online metadata (poster + backdrop + tmdb id) when the page has it
         val watchUrl = buttons.firstOrNull { WATCH_HOST.containsMatchIn(it.second) }?.second
         val play = watchUrl?.let { fetchPlay(it) }
-        val files = buttons.mapNotNull { (label, href) ->
-            when {
-                WATCH_HOST.containsMatchIn(href) -> HubFile("Watch Online", listOf(href))
-                WATCH2_HOST.containsMatchIn(href) -> HubFile("Watch Online", listOf(href))
-                else -> HubFile(label, listOf(href))
+        // 4KHdHub button: routed to Resolver4K at loadLinks time
+        val fourkUrl = buttons.firstOrNull { Resolver4K.is4k(it.second) }?.second
+        val files = buildList {
+            buttons.mapNotNull { (label, href) ->
+                when {
+                    Resolver4K.is4k(href) -> null // handled by Resolver4K
+                    WATCH_HOST.containsMatchIn(href) -> add(HubFile("Watch Online", listOf(href)))
+                    WATCH2_HOST.containsMatchIn(href) -> add(HubFile("Watch Online", listOf(href)))
+                    else -> add(HubFile(label, listOf(href)))
+                }
             }
         }
+        if (fourkUrl != null) files.add(HubFile("4K", listOf(fourkUrl)))
 
         val art = Tmdb.resolve(
             tmdbId = play?.tmdbId,
@@ -403,14 +411,18 @@ class HDHub4uProvider : MainAPI() {
         val paEpisodes = paSeason?.episodes
 
         // still no episode rows: pack-based series ("Single Episode x264 Links"
-        // with "480p EP – PACK" buttons) - the pack pages hold every episode's
+        // with "480p EP - PACK" buttons) - the pack pages hold every episode's
         // file, the PA series page gives the episode list + per-episode watch
         // urls (hdplay4u.tv/series/<imdb>/s-01/ep-NN). Only episodes that
         // exist on the site are built: pack file numbers win, and unaired PA
         // entries (has != 1) never add an episode the site does not carry.
         if (rows.isEmpty()) {
-            val packLinks = buttons.filter { it.second.contains("/packs/", true) }
-                .map { it.second }.distinct()
+            // pack links can sit on the page outside h3/h4/h5 rows too
+            val packLinks = (buttons.map { it.second } +
+                doc.select("a[href]").map { it.attr("abs:href").ifBlank { it.attr("href") } })
+                .filter { it.contains("/packs/", true) }
+                .map { it.substringBefore("#") }
+                .distinct()
             val packFiles = packLinks.amap { pack -> packEpisodeFiles(pack) }
                 .flatten()
                 .groupBy({ it.first }, { it.second })
@@ -430,15 +442,17 @@ class HDHub4uProvider : MainAPI() {
             }
         }
 
-        // 4khdhub series button ("AVC | HEVC | AV1" / "4K | SDR | HDR | DV | HEVC"):
-        // its page lists every episode's download items. Links only ever MERGE
-        // into episodes the site itself carries - the 4khdhub page can list
-        // unaired episodes the hdhub4u page does not have, and those must not
-        // appear in the app.
-        val fourkUrl = buttons.firstOrNull { Regex("""(?i)4khdhub\.""").containsMatchIn(it.second) }?.second
-        val fourkEps = fourkUrl?.let { fourkEpisodeLinks(it) }
-        fourkEps?.forEach { (ep, links) ->
-            rows[ep]?.addAll(links.map { "4K" to it })
+        // 4KHdHub series button ("AVC | HEVC | AV1" / "4K | SDR | HDR | DV | HEVC"):
+        // the link is attached to EVERY episode the site carries as a "4K" file,
+        // and Resolver4K resolves only the played episode's items at loadLinks
+        // time (episode number is carried in the HubFile). The 4khdhub page can
+        // list unaired episodes the hdhub4u page does not have, and those never
+        // appear here because only the site's own rows drive the episode list.
+        val fourkUrl = buttons.firstOrNull { Resolver4K.is4k(it.second) }?.second
+        if (fourkUrl != null && rows.isNotEmpty()) {
+            rows.keys.forEach { ep ->
+                rows[ep]!!.add("4K" to fourkUrl)
+            }
         }
 
         // TMDB episode metadata (title / description / air date / still) for
@@ -455,24 +469,35 @@ class HDHub4uProvider : MainAPI() {
         val episodes = rows.entries
             .sortedWith(compareBy({ it.key }))
             .map { (ep, links) ->
+                // website episode title: the site's own "EPiSODE N" row text,
+                // otherwise the PA player's episode title (also a website source)
+                val siteEpTitle = rowList.firstOrNull { (t, _) ->
+                    (EPISODE_TEXT.find(t)?.groupValues?.get(1)?.toIntOrNull() == ep) ||
+                        (E_ROW_TEXT.find(t)?.groupValues?.get(1)?.toIntOrNull() == ep)
+                }?.first?.let { EPISODE_TEXT.find(it)?.value }
                 val meta = paEpisodes?.get(ep.toString())
                 val tmeta = tmdbEps?.get(ep)
-                val download = links.filter { !WATCH_HOST.containsMatchIn(it.second) && !WATCH2_HOST.containsMatchIn(it.second) }
+                val download = links.filter { !WATCH_HOST.containsMatchIn(it.second) && !WATCH2_HOST.containsMatchIn(it.second) && !Resolver4K.is4k(it.second) }
                     .map { it.second }
                 val watch = links.filter { WATCH_HOST.containsMatchIn(it.second) }.map { it.second }
                 val watch2 = links.filter { WATCH2_HOST.containsMatchIn(it.second) }.map { it.second }
+                val fourk = links.filter { Resolver4K.is4k(it.second) }.map { it.second }
                 val files = buildList {
                     if (download.isNotEmpty()) add(HubFile("Episode $ep", download))
                     if (watch.isNotEmpty()) add(HubFile("Watch Online", watch))
                     if (watch2.isNotEmpty()) add(HubFile("Watch 2", watch2))
+                    if (fourk.isNotEmpty()) add(HubFile("4K", fourk, ep))
                 }
                 newEpisode(files.toJson()) {
                     this.season = season
                     this.episode = ep
-                    this.name = tmeta?.name?.takeIf { it.isNotBlank() }
+                    // episode title source order: website text -> TMDB -> "Episode N"
+                    this.name = siteEpTitle?.trim()
+                        ?: tmeta?.name?.takeIf { it.isNotBlank() }
                         ?: meta?.title?.takeIf { it.isNotBlank() }
                         ?: "Episode $ep"
-                    this.description = (tmeta?.overview ?: meta?.overview)?.takeIf { it.isNotBlank() }
+                    this.description = tmeta?.overview?.takeIf { it.isNotBlank() }
+                        ?: meta?.overview?.takeIf { it.isNotBlank() }
                     // air date goes to Cloudstream's own episode date field
                     tmeta?.airDate?.takeIf { it.isNotBlank() }?.let { d -> this.addDate(d, "yyyy-MM-dd") }
                     this.posterUrl = tmeta?.stillPath?.takeIf { it.isNotBlank() }?.let { "https://image.tmdb.org/t/p/w500$it" }
@@ -510,39 +535,6 @@ class HDHub4uProvider : MainAPI() {
     }.getOrNull()
 
     /**
-     * 4khdhub series page -> episode number -> that episode's download links
-     * (hubcloud / hubdrive / greenmotors urls of every quality row). The .one
-     * and .lol tlds serve the same page; one can sit behind a challenge while
-     * the other answers, so the mirror is the retry.
-     */
-    private suspend fun fourkEpisodeLinks(fourkUrl: String): Map<Int, List<String>> {
-        val mirror = if (fourkUrl.contains(".one/", true)) fourkUrl.replace(".one/", ".lol/", ignoreCase = true)
-        else fourkUrl.replace(".lol/", ".one/", ignoreCase = true)
-        val first = runCatching { fourkParse(fourkUrl) }.getOrDefault(emptyMap())
-        return if (first.isNotEmpty()) first
-        else runCatching { fourkParse(mirror) }.getOrDefault(emptyMap())
-    }
-
-    private suspend fun fourkParse(fourkUrl: String): Map<Int, List<String>> = runCatching {
-        val doc = app.get(fourkUrl, headers = HubResolver.ua).document
-        val out = HashMap<Int, MutableList<String>>()
-        doc.select("#episodes .season-item.episode-item").forEach { group ->
-            group.select(".episode-download-item").forEach { item ->
-                val fileName = item.selectFirst(".episode-file-title")?.text()?.trim().orEmpty()
-                // the filename season is unreliable, the badge wins
-                val ep = item.selectFirst(".badge-psa")?.text()
-                    ?.let { Regex("(\\d+)").find(it)?.value?.toIntOrNull() }
-                    ?: Regex("E(\\d+)", RegexOption.IGNORE_CASE).find(fileName)?.groupValues?.get(1)?.toIntOrNull()
-                    ?: return@forEach
-                val links = item.select(".episode-links a[href]").map { it.attr("href") }
-                    .filter { it.startsWith("http") && TARGET_HOST.containsMatchIn(it) }.distinct()
-                if (links.isNotEmpty()) out.getOrPut(ep) { mutableListOf() }.addAll(links)
-            }
-        }
-        out
-    }.getOrDefault(emptyMap())
-
-    /**
      * hubdrive.blog/packs/<id> page -> (episode number, /file/<id>) pairs. The
      * pack page lists every episode file; the episode number comes from the
      * SxxEyy part of the file title.
@@ -550,7 +542,9 @@ class HDHub4uProvider : MainAPI() {
     private suspend fun packEpisodeFiles(packUrl: String): List<Pair<Int, String>> = runCatching {
         val doc = app.get(packUrl, headers = HubResolver.ua).document
         val base = Regex("""https?://[^/]+""").find(packUrl)?.value ?: packUrl
-        doc.select("div.pack-clean-file").mapNotNull { div ->
+        // pack rows are divs with onclick="window.open('/file/N', '_blank')"
+        // and a .pack-clean-title child carrying the file name
+        val rows = doc.select("div.pack-clean-file").mapNotNull { div ->
             val onclick = div.attr("onclick")
             val id = Regex("""/file/(\d+)""").find(onclick)?.groupValues?.get(1) ?: return@mapNotNull null
             val title = div.selectFirst(".pack-clean-title")?.text()?.trim().orEmpty()
@@ -558,6 +552,16 @@ class HDHub4uProvider : MainAPI() {
                 ?.groupValues?.get(1)?.toIntOrNull() ?: return@mapNotNull null
             ep to "$base/file/$id"
         }
+        if (rows.isEmpty()) {
+            // fallback: onclick-anchored scan (the div markup can nest)
+            Regex("""onclick="window\.open\('/file/(\d+)'[^)]*\)""").findAll(doc.toString()).mapNotNull { m ->
+                val after = doc.toString().substring(m.range.last, minOf(m.range.last + 700, doc.toString().length))
+                val title = Regex("""pack-clean-title[^>]*>\s*(.*?)\s*<""").find(after)?.groupValues?.get(1).orEmpty()
+                val ep = Regex("""S\d+E(\d+)""", RegexOption.IGNORE_CASE).find(title)
+                    ?.groupValues?.get(1)?.toIntOrNull() ?: return@mapNotNull null
+                ep to "$base/file/${m.groupValues[1]}"
+            }.toList()
+        } else rows
     }.getOrDefault(emptyList())
 
     // ---------------- Links ----------------
@@ -570,7 +574,26 @@ class HDHub4uProvider : MainAPI() {
     ): Boolean {
         val files = runCatching { parseJson<List<HubFile>>(data) }.getOrNull().orEmpty()
         if (files.isEmpty()) return false
-        HubResolver.resolveAll(files.flatMap { it.links }, mainUrl, subtitleCallback, callback)
+        // 4KHdHub links are Resolver4K's territory: video url extraction and
+        // everything after happens there, with the "4KHdHub • " prefix. An
+        // episode-aware file routes the 4K page per-episode (only that
+        // episode's items resolve); a movie file resolves every quality.
+        val fourkFiles = files.filter { f -> f.links.any { Resolver4K.is4k(it) } }
+        val restLinks = files.flatMap { it.links }.filterNot { Resolver4K.is4k(it) }
+        if (restLinks.isNotEmpty()) HubResolver.resolveAll(restLinks.distinct(), mainUrl, subtitleCallback, callback)
+        fourkFiles.forEach { f ->
+            val fourkLinks = f.links.filter { Resolver4K.is4k(it) }.distinct()
+            fourkLinks.forEach { link ->
+                runCatching {
+                    if (f.episode != null) {
+                        // series: only the played episode's items resolve
+                        Resolver4K.resolveSeriesEpisode(link, f.episode, subtitleCallback, callback)
+                    } else {
+                        Resolver4K.resolveMovie(link, subtitleCallback, callback)
+                    }
+                }
+            }
+        }
         return true
     }
 }

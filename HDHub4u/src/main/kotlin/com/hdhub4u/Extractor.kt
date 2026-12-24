@@ -1076,6 +1076,12 @@ open class HdPlay : ExtractorApi() {
     }
 }
 
+/** hdplay4u.net is the live domain now (hdplay4u.tv 301s to it); same PA player, same seal. */
+open class HdPlayNet : HdPlay() {
+    override var name = "HDPlay"
+    override var mainUrl = "hdplay4u.net"
+}
+
 /** playdrive.vip pages use the same player and the same seal. */
 open class PlayDrive : HdPlay() {
     override var name = "PlayDrive"

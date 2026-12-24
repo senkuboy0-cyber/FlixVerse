@@ -31,12 +31,14 @@ class HDHub4uPlugin : Plugin() {
         registerExtractorAPI(Gdflix())      // gdflix.* file pages
         registerExtractorAPI(Filepress())   // filepress.* SPA files
         registerExtractorAPI(FileBee())     // filebee.* (same platform)
-        registerExtractorAPI(Hub4k())       // 4khdhub.* movie / series pages
+        // 4khdhub.* pages are Resolver4K's own territory (provider routes
+        // them directly); no extractor registration to avoid double handling
 
-        // PA player family. play4u is registered first so the hdplay4u.tv
+        // PA player family. play4u is registered first so the hdplay4u
         // prefix check wins for its own domain (reverse iteration order).
         registerExtractorAPI(Play4u())      // play4u.org watch pages
         registerExtractorAPI(HdPlay())      // hdplay4u.tv watch pages
+        registerExtractorAPI(HdPlayNet())   // hdplay4u.net watch pages (live domain)
         registerExtractorAPI(PlayDrive())   // playdrive.vip watch pages
     }
 }
