@@ -86,14 +86,14 @@
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/HDPlay4u.cs3",
         "status": 1,
-        "version": 2,
+        "version": 3,
         "name": "HDPlay4u",
         "internalName": "HDPlay4u",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "HDPlay4u Movies and Series with multi audio (Hindi, Tamil, Telugu, English and more), TMDB artwork",
-        "fileSize": 41112,
+        "fileSize": 41114,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
         "language": "hi",
         "tvTypes": [
@@ -102,7 +102,7 @@
         ],
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/HDPlay4u/icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-435a4cea597ebd224a4210b358fa1aec5c98cdca7302ffbc7c188f79fe139c9d"
+        "fileHash": "sha256-def066c5a8e4a71be5ab4646d87cbc24e4085f2ee32c1983a3422383f5fcfd67"
     },
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/Mlsbd.cs3",
