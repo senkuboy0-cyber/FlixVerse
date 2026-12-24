@@ -6,7 +6,6 @@ import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
-import com.lagradost.cloudstream3.utils.getQualityFromName
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -318,7 +317,7 @@ object Resolver4K {
         val display = Regex("""\d{3,4}[pP]\s*""").replace(label, "").trim().ifBlank { "Video" }
         callback(
             newExtractorLink(server, "$server · $display", url, ExtractorLinkType.VIDEO) {
-                this.quality = getQualityFromName(label)
+                this.quality = getIndexQuality(label)
                 if (referer != null) this.referer = referer
             }
         )
