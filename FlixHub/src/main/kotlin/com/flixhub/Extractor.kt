@@ -521,7 +521,7 @@ class HDPlay4U : ExtractorApi() {
                 watch,
                 headers = mapOf(
                     "User-Agent" to VidriftResolver.BROWSER_UA,
-                    "Referer" to referer ?: "https://flixhub.us/"
+                    "Referer" to (referer ?: "https://flixhub.us/")
                 )
             )
         } catch (_: Exception) {
