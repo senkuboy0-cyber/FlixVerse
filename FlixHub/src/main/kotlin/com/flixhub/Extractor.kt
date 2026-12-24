@@ -5,13 +5,8 @@ import com.fasterxml.jackson.databind.DeserializationFeature
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.lagradost.cloudstream3.app
-import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.utils.*
-import com.lagradost.cloudstream3.utils.AppUtils.tryParseJson
-import com.lagradost.cloudstream3.utils.AppUtils.parseJson
-import org.json.JSONArray
 import org.json.JSONObject
-import java.math.BigInteger
 import java.security.MessageDigest
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
@@ -72,7 +67,7 @@ open class VSharedPlayer : ExtractorApi() {
     private fun ivHex(host: String): String {
         val hostHex = host.toByteArray(Charsets.UTF_8).joinToString("") { "%02x".format(it) }
         val combined = saltHex + hostHex
-        return if (combined.length > 32) combined.substring(0, 32) else combined.padEnd(32, "0")
+        return if (combined.length > 32) combined.substring(0, 32) else combined.padEnd(32, '0')
     }
 
     private fun cipher(opMode: Int, host: String): Cipher =
