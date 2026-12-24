@@ -9,6 +9,7 @@ import com.lagradost.cloudstream3.utils.loadExtractor
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import java.net.URLEncoder
 
 /**
  * Link discovery for HDHub4u download buttons. No extraction code lives here:
@@ -77,7 +78,19 @@ object HubResolver {
 
     /** greenmotors page -> target url (payload decode, no mediator follow). */
     private suspend fun decodeGreen(url: String, mainUrl: String): String? {
-        val body = app.get(url, headers = ua, referer = "$mainUrl/").text
+        val id = Regex("""[?&]id=([^&]+)""").find(url)?.groupValues?.get(1)
+            ?: url.trimEnd('/').substringAfterLast('/').takeIf { it.isNotBlank() }
+            if (id.isNullOrBlank()) return null
+        // restore '+' lost in the site href, then re-encode: a raw '+' in the
+        // query string arrives as a space and the site answers
+        // "Failed to decode link"
+        val rawId = id.replace(" ", "+")
+        val full = if (url.contains("id=")) {
+            url.substringBefore("id=") + "id=" + URLEncoder.encode(rawId, "UTF-8")
+        } else {
+            "$url?id=${URLEncoder.encode(rawId, "UTF-8")}"
+        }
+        val body = app.get(full, headers = ua, referer = "$mainUrl/").text
         val o = Regex("""s\('o','([^']+)'""").find(body)?.groupValues?.get(1) ?: return null
         return runCatching {
             val json = b64(rot13(b64(b64(o))))
@@ -86,7 +99,11 @@ object HubResolver {
         }.getOrNull()
     }
 
-    /** hblinks archive page -> every download target it holds (all qualities). */
+    /**
+     * hblinks archive page -> every download target it holds (all qualities).
+     * Each quality block: "480p - Drive | Instant | Direct" (hubdrive +
+     * hubcdn + hubcloud) plus extra WEB-DL rows.
+     */
     private suspend fun hblinksLinks(url: String): List<String> {
         val doc = app.get(url, headers = ua).document
         return doc.select("a[href]").mapNotNull { a ->
@@ -112,11 +129,13 @@ object HubResolver {
     /**
      * Expands one button link into its real target urls.
      * greenmotors -> target (hblinks or direct); hblinks -> targets; else as-is.
+     * 4KHdHub links are NOT handled here - Resolver4K owns them end to end.
      */
     suspend fun targets(link: String, mainUrl: String): List<String> = when {
+        Resolver4K.is4k(link) -> emptyList() // 4KHdHub is Resolver4K's own territory
         link.contains("greenmotors", true) ->
             decodeGreen(link, mainUrl)?.let { targets(it, mainUrl) } ?: emptyList()
-        link.contains("hblinks.lol", true) -> hblinksLinks(link)
+        link.contains("hblinks", true) -> hblinksLinks(link)
         else -> listOf(link)
     }
 
