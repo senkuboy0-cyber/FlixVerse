@@ -128,7 +128,7 @@ open class VSharedPlayer : ExtractorApi() {
                 val label = o.optString("label", "").takeIf { it.isNotBlank() }
                     ?: o.optString("lang", "").takeIf { it.isNotBlank() }
                     ?: "Subtitle"
-                subtitleCallback(SubtitleFile(label, subUrl))
+                subtitleCallback(newSubtitleFile(label, subUrl))
             }
         }
 
@@ -236,7 +236,7 @@ open class StreamHG : ExtractorApi() {
         for (m in subMatches) {
             val subtitleUrl = m.groupValues[1]
             val subtitleName = m.groupValues.getOrNull(2)?.takeIf { it.isNotBlank() } ?: "Subtitle ${counter++}"
-            subtitleCallback.invoke(SubtitleFile(subtitleName, subtitleUrl))
+            subtitleCallback.invoke(newSubtitleFile(subtitleName, subtitleUrl))
         }
 
         val labelled = Regex("""qualityLabels["']?\s*:\s*\{[^}]*?"\d+"\s*:\s*"(\d+)\s*p""", RegexOption.IGNORE_CASE)
@@ -307,7 +307,7 @@ class Vidara : ExtractorApi() {
                 val o = arr.optJSONObject(i) ?: continue
                 val subUrl = o.optString("file_path", "").takeIf { it.startsWith("http") } ?: continue
                 val label = o.optString("language", "").takeIf { it.isNotBlank() } ?: "Subtitle"
-                subtitleCallback(SubtitleFile(label, subUrl))
+                subtitleCallback(newSubtitleFile(label, subUrl))
             }
         }
 
