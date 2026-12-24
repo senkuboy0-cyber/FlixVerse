@@ -336,6 +336,14 @@ open class HubCloud : ExtractorApi() {
          * show the server name only, with the quality label rendered by
          * Cloudstream from the [quality] int parsed out of the file name.
          */
+        /**
+         * Emits one link. Dedup happens on a PROCESS-WIDE url set: the same
+         * file can be reached through several dispatch paths at once (a
+         * HubCloud box dispatched directly AND the same box as a HubDrive
+         * fallback), and per-page sets would emit its servers twice.
+         */
+        private val globalSeen = java.util.Collections.synchronizedSet(HashSet<String>())
+
         internal suspend fun emit(
             server: String,
             fileName: String,
@@ -347,6 +355,7 @@ open class HubCloud : ExtractorApi() {
             label: String? = null
         ) {
             if (!seenUrls.add(url)) return
+            if (!globalSeen.add(url)) return
             val linkName = if (label.isNullOrBlank()) server else "$server $label"
             callback(
                 newExtractorLink(server, linkName, url, ExtractorLinkType.VIDEO) {
@@ -375,7 +384,8 @@ open class HubCloud : ExtractorApi() {
         }
     }
 
-    /** hubcloud /box/<id>: the buttons live on the page itself. */
+    /** hubcloud /box/<id>: the page holds only a "Generate Direct Download
+     *  Link" anchor (?t=token); the server buttons live on the page it opens. */
     private suspend fun boxPage(
         url: String,
         subtitleCallback: (com.lagradost.cloudstream3.SubtitleFile) -> Unit,
@@ -384,6 +394,20 @@ open class HubCloud : ExtractorApi() {
         val page = app.get(url, headers = HubResolver.ua)
         val fileName = page.document.title() ?: ""
         val seenUrls = HashSet<String>()
+        // follow the generate link (?t= token); on failure the box page itself
+        // is still tried (older boxes can carry the buttons directly)
+        val generated = runCatching {
+            val genUrl = page.document.selectFirst("a#download")?.attr("href")?.takeIf { it.startsWith("http") }
+                ?: page.document.select("a[href]").firstOrNull {
+                    it.text().contains("Generate", true) &&
+                        it.attr("href").startsWith("http") &&
+                        it.attr("href").contains("?t=")
+                }?.attr("href")
+            genUrl?.let { app.get(it, headers = HubResolver.ua, referer = page.url) }
+        }.getOrNull()
+        if (generated != null) {
+            pageButtons(generated.document, generated.url, fileName, seenUrls, subtitleCallback, callback)
+        }
         pageButtons(page.document, page.url, fileName, seenUrls, subtitleCallback, callback)
     }
 
@@ -716,7 +740,18 @@ open class HubDrive : ExtractorApi() {
         try {
             val page = app.get(url, headers = HubResolver.ua)
             val downId = page.document.selectFirst("#down-id")?.text()?.trim()
-            hubDriveInstant(page.url, downId, callback)
+            val emitted = hubDriveInstant(page.url, downId, callback)
+            // the site itself says on failure: "Please try [Hubcloud Server]" -
+            // when the instant download cannot be generated, resolve the
+            // HubCloud drive/box the page links (its servers still carry the file)
+            if (!emitted) {
+                val inner = page.document.select("a[href]").mapNotNull { a ->
+                    a.attr("abs:href").ifBlank { a.attr("href") }
+                }.firstOrNull { Regex("""(?i)hubcloud\.[a-z]+/(?:drive|box)/""").containsMatchIn(it) }
+                if (inner != null) runCatching {
+                    loadExtractor(inner, url, subtitleCallback, callback)
+                }
+            }
         } catch (_: Exception) {
             // nothing emitted
         }
@@ -730,14 +765,18 @@ open class HubDrive : ExtractorApi() {
         return "$sign${abs / 60}." + "%02d".format(abs % 60)
     }
 
+    /**
+     * The instant-download flow. Returns true when at least one link was
+     * emitted (the caller then skips the HubCloud fallback).
+     */
     private suspend fun hubDriveInstant(
         fileUrl: String,
         downId: String?,
         callback: (ExtractorLink) -> Unit
-    ) {
+    ): Boolean {
         val id = downId?.takeIf { it.isNotBlank() }
             ?: Regex("/file/([A-Za-z0-9]+)").find(fileUrl)?.groupValues?.get(1)
-            ?: return
+            ?: return false
         val res = app.post(
             "${getBaseUrl(fileUrl)}/ajax.php?ajax=direct-download",
             headers = HubResolver.ua + mapOf(
@@ -747,8 +786,8 @@ open class HubDrive : ExtractorApi() {
             ),
             data = mapOf("id" to id)
         )
-        val obj = runCatching { JSONObject(res.text) }.getOrNull() ?: return
-        if (obj.optString("code") != "200") return
+        val obj = runCatching { JSONObject(res.text) }.getOrNull() ?: return false
+        if (obj.optString("code") != "200") return false
 
         val seenUrls = HashSet<String>()
 
@@ -802,6 +841,7 @@ open class HubDrive : ExtractorApi() {
             val fn = obj.optJSONObject("data")?.optString("n").orEmpty()
             HubCloud.emit("HubDrive", fn, gd, null, seenUrls, callback, label = formatLabel(fn))
         }
+        return seenUrls.isNotEmpty()
     }
 }
 

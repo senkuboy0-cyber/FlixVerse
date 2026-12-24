@@ -469,12 +469,29 @@ class HDHub4uProvider : MainAPI() {
         val episodes = rows.entries
             .sortedWith(compareBy({ it.key }))
             .map { (ep, links) ->
-                // website episode title: the site's own "EPiSODE N" row text,
-                // otherwise the PA player's episode title (also a website source)
+                // website episode title: only a row text that actually NAMES the
+                // episode ("E01 – Winter Is Coming"); a bare "EPiSODE N" carries
+                // nothing beyond the number, so the real title falls through to
+                // TMDB / the watch player (both verified sources)
                 val siteEpTitle = rowList.firstOrNull { (t, _) ->
                     (EPISODE_TEXT.find(t)?.groupValues?.get(1)?.toIntOrNull() == ep) ||
                         (E_ROW_TEXT.find(t)?.groupValues?.get(1)?.toIntOrNull() == ep)
-                }?.first?.let { EPISODE_TEXT.find(it)?.value }
+                }?.first?.let { rowText ->
+                    val m = EPISODE_TEXT.find(rowText) ?: E_ROW_TEXT.find(rowText)
+                    m?.let {
+                        val before = rowText.substring(0, it.range.first).trim()
+                        val after = rowText.substring(it.range.last + 1)
+                            .trim().trimStart('|', '–', '—', '-').trim()
+                            .replace(Regex("""(?i)\bwatch\b"""), "").trim()
+                        // strip quality/size noise that follows the number
+                        val realName = (before + " " + after).trim()
+                        val looksBare = realName.isBlank() ||
+                            Regex("""(?i)^(ep?i?sode\s*\d*|ep\s*\d*|\d*)$""").matches(realName) ||
+                            // "Drive | Instant" style host lists are not names
+                            Regex("""(?i)^(drive|instant|direct|watch|online)(\s*[|–—-].*)?$""").matches(realName)
+                        if (looksBare) null else realName
+                    }
+                }
                 val meta = paEpisodes?.get(ep.toString())
                 val tmeta = tmdbEps?.get(ep)
                 val download = links.filter { !WATCH_HOST.containsMatchIn(it.second) && !WATCH2_HOST.containsMatchIn(it.second) && !Resolver4K.is4k(it.second) }
