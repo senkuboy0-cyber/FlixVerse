@@ -84,27 +84,6 @@
         "fileHash": "sha256-7d2d5197813460ea5dca429ac2b71ba4efedc6b920ebf9a8cd7d27f6e18289a8"
     },
     {
-        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/HDMovie2.cs3",
-        "status": 1,
-        "version": 2,
-        "name": "HDMovie2",
-        "internalName": "HDMovie2",
-        "authors": [
-            "senkuboy0-cyber"
-        ],
-        "description": "HDMovie2 Provider for Movies and TV Series (hdm2-player + AbyssPlayer streams)",
-        "fileSize": 36055,
-        "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
-        "language": "hi",
-        "tvTypes": [
-            "Movie",
-            "TvSeries"
-        ],
-        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/HDMovie2/icon.png",
-        "apiVersion": 1,
-        "fileHash": "sha256-a62372819ac49a01e75dfb8d92cfd7fc8bfb7d035231320b6fca25c526832809"
-    },
-    {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/HDPlay4u.cs3",
         "status": 1,
         "version": 2,
