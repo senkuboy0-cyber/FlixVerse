@@ -193,7 +193,7 @@ data class SearchApiItem(
  * Seal (proof of work + XOR). The CDN (neopulse.vip) requires the site referer.
  */
 class HDPlay4uProvider : MainAPI() {
-    override var mainUrl = "https://hdplay4u.tv"
+    override var mainUrl = "https://hdplay4u.net"
     override var name = "HDPlay4u"
     override var lang = "hi"
     override val hasMainPage = true
