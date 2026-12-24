@@ -137,10 +137,9 @@ open class VSharedPlayer : ExtractorApi() {
         val tracking = runCatching {
             app.get("$origin/api/stream/tracking?c=$c&ld=1&transport=body", headers = headers)
         }.getOrNull() ?: return
-        // the sealed config rides in the x-tracking response header (case-insensitive lookup)
-        val sealed = tracking.headers.entries
-            .firstOrNull { it.key.equals("x-tracking", ignoreCase = true) }?.value?.takeIf { it.isNotBlank() }
-            ?: return
+        // the sealed config rides in the x-tracking response header
+        // (okhttp header lookup is already case-insensitive)
+        val sealed = tracking.headers["x-tracking"]?.takeIf { it.isNotBlank() } ?: return
         val json = unsealPayload(sealed, host) ?: return
         val stream = runCatching { JSONObject(json).optJSONObject("stream") }.getOrNull() ?: return
 
