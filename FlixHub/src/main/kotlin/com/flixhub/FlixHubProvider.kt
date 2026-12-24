@@ -15,7 +15,7 @@ data class FlixPayload(
     val type: String,          // "movie" | "tv"
     val tmdbId: Int,
     val season: Int? = null,   // tv only
-    val episode: Int? = null    // tv only
+    val episode: Int? = null   // tv only
 )
 
 /**
@@ -26,11 +26,13 @@ data class FlixPayload(
  * the site's public api key. Watch urls use TMDB ids:
  * /watch?id=656908&type=movie and /watch?id=200709&ep=1.
  *
- * Video comes from the site's two working embed servers:
- * - Rift  -> embed.vidrift.net with parent=flixhub.us (see VidriftResolver)
- * - NetOut -> GitHub-backed playlists (see NetOutResolver)
- * (FlixScape, Vidly and ZXCPrime are Cloudflare-walled or dead, VersePlay is a
- * wrapper around further third-party embeds - left out of v1.)
+ * Video comes from every server button on the site's watch page:
+ * - Rift     embed.vidrift.net with parent=flixhub.us (VidriftResolver)
+ * - NetOut   GitHub-backed multi-audio playlists (NetOutResolver)
+ * - VersePlay wrapper page whose buttons point at third-party embeds:
+ *   VidShared / FileSunny / TodayFiles / HDPlay4u / StreamHG / Vidara (see
+ *   Extractor.kt, resolved through VersePlayResolver)
+ * - Vidly    Next.js player with a sealed session token (VidlyResolver)
  */
 class FlixHubProvider : MainAPI() {
     override var mainUrl = "https://flixhub.us"
@@ -81,7 +83,9 @@ class FlixHubProvider : MainAPI() {
         val resp = mapper.readValue<TmdbPage>(
             app.get("$TMDB/discover/$media?api_key=$TMDB_KEY&include_adult=false&sort_by=popularity.desc&page=$page$filters").text
         )
-        val items = resp.results.orEmpty().mapNotNull { it.toSearch() }
+        // discover results carry no media_type, so the section's own type is
+        // passed down - otherwise every series would look like a movie
+        val items = resp.results.orEmpty().mapNotNull { it.toSearch(media) }
         val hasMore = items.isNotEmpty() && page < (resp.totalPages ?: 1)
         return newHomePageResponse(HomePageList(request.name, items), hasMore)
     }
@@ -102,10 +106,20 @@ class FlixHubProvider : MainAPI() {
         return newSearchResponseList(items, hasMore)
     }
 
-    private fun TmdbItem.toSearch(): SearchResponse? {
+    /**
+     * @param mediaHint "movie" | "tv" from the calling section; discover
+     * responses have no media_type of their own, and search/multi entries
+     * carry it, so the hint only fills the gap.
+     */
+    private fun TmdbItem.toSearch(mediaHint: String? = null): SearchResponse? {
         val id = id ?: return null
         val title = (title ?: name)?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        val isTv = mediaType == "tv"
+        val isTv = when {
+            mediaType != null -> mediaType == "tv"
+            mediaHint != null -> mediaHint == "tv"
+            // first_air_date only exists on tv entries
+            else -> firstAirDate != null
+        }
         val year = (releaseDate ?: firstAirDate)?.take(4)?.toIntOrNull()
         val poster = posterPath?.let { "$TMDB_IMG/w500$it" }
         val url = "$mainUrl/watch?id=$id" + if (isTv) "&ep=1" else "&type=movie"
@@ -130,13 +144,41 @@ class FlixHubProvider : MainAPI() {
         // /watch?id=656908&type=movie | /watch?id=200709&ep=1
         val id = Regex("[?&]id=(\\d+)").find(url)?.groupValues?.get(1)?.toIntOrNull()
             ?: error("Not a FlixHub watch url: $url")
-        val isMovie = Regex("[?&]type=movie").containsMatchIn(url)
-        val ep = Regex("[?&]ep=(\\d+)").find(url)?.groupValues?.get(1)?.toIntOrNull()
 
-        if (isMovie) {
-            val d = mapper.readValue<TmdbMovieDetails>(
+        suspend fun movieDetails(): TmdbMovieDetails? = runCatching {
+            mapper.readValue<TmdbMovieDetails>(
                 app.get("$TMDB/movie/$id?api_key=$TMDB_KEY&append_to_response=recommendations,images&include_image_language=en,null,hi,bn").text
             )
+        }.getOrNull()
+
+        suspend fun tvDetails(): TmdbTvDetails? = runCatching {
+            mapper.readValue<TmdbTvDetails>(
+                app.get("$TMDB/tv/$id?api_key=$TMDB_KEY&append_to_response=recommendations,images&include_image_language=en,null,hi,bn").text
+            )
+        }.getOrNull()
+
+        // A stale or mistyped movie/tv tag on a url must not break the page:
+        // try the url's own type first, then the other one before giving up.
+        var isMovie = Regex("[?&]type=movie").containsMatchIn(url)
+        var movie: TmdbMovieDetails? = null
+        var tv: TmdbTvDetails? = null
+        if (isMovie) {
+            movie = movieDetails()
+            if (movie == null) {
+                tv = tvDetails()
+                isMovie = false
+            }
+        } else {
+            tv = tvDetails()
+            if (tv == null) {
+                movie = movieDetails()
+                isMovie = true
+            }
+        }
+        if (movie == null && tv == null) error("Title $id not found")
+
+        if (isMovie && movie != null) {
+            val d = movie
             val title = d.title?.trim()?.takeIf { it.isNotEmpty() } ?: "Movie $id"
             val art = d.pickArt()
             val recs = d.recommendations?.results.orEmpty()
@@ -154,9 +196,7 @@ class FlixHubProvider : MainAPI() {
             }
         }
 
-        val d = mapper.readValue<TmdbTvDetails>(
-            app.get("$TMDB/tv/$id?api_key=$TMDB_KEY&append_to_response=recommendations,images&include_image_language=en,null,hi,bn").text
-        )
+        val d = tv ?: error("Title $id not found")
         val title = d.name?.trim()?.takeIf { it.isNotEmpty() } ?: "Series $id"
         val art = d.pickArt()
         val recs = d.recommendations?.results.orEmpty()
@@ -213,11 +253,11 @@ class FlixHubProvider : MainAPI() {
         val episode = (payload.episode ?: 1).coerceAtLeast(1)
 
         val seenSubs = java.util.Collections.synchronizedSet(HashSet<String>())
-        suspend fun pushSub(label: String?, url: String?) {
+        fun pushSub(label: String?, url: String?) {
             if (url.isNullOrBlank() || !url.startsWith("http")) return
             if (!seenSubs.add(url)) return
             subtitleCallback(
-                newSubtitleFile(label?.trim()?.takeIf { it.isNotEmpty() } ?: "Subtitles", url) {
+                SubtitleFile(label?.trim()?.takeIf { it.isNotEmpty() } ?: "Subtitles", url) {
                     // vidrift's /api/subtitles is behind the same WAF: 403 without a browser UA (verified live)
                     this.headers = if (url.startsWith(VidriftResolver.EMBED)) {
                         mapOf(
@@ -234,7 +274,7 @@ class FlixHubProvider : MainAPI() {
             if (url.isNullOrBlank() || !url.startsWith("http")) return
             if (!seenUrls.add(url)) return
             // vidrift CDNs (and its own proxies) play with the embed as referer,
-            // NetOut's CDNs with the flixhub referer - both need the browser UA
+            // the other servers with the flixhub referer - all need the browser UA
             val referer = if (url.startsWith(VidriftResolver.EMBED)) "${VidriftResolver.EMBED}/" else "$mainUrl/"
             callback(
                 newExtractorLink(
@@ -294,15 +334,58 @@ class FlixHubProvider : MainAPI() {
                 push("NetOut", "NetOut", url, NetOutResolver.qualityFromUrl(url))
             }
         }
+
+        // 3) VersePlay: every platform button on the wrapper page
         runCatching {
-            NetOutResolver.subtitles(type, tmdbId, season, episode).forEach { pushSub(it.label, it.url) }
+            val subSink = { sub: SubtitleFile -> pushSub(sub.label, sub.url) }
+            val linkSink = { link: ExtractorLink ->
+                if (seenUrls.add(link.url)) callback(link)
+            }
+            for (btn in VersePlayResolver.platforms(type, tmdbId, season, episode)) {
+                when (btn.platform) {
+                    "vsembed" -> VSharedPlayer().getUrl(btn.url, "$mainUrl/", subSink, linkSink)
+                    "filesunny" -> FileSunny().getUrl(btn.url, "$mainUrl/", subSink, linkSink)
+                    "todayfiles" -> TodayFiles().getUrl(btn.url, "$mainUrl/", subSink, linkSink)
+                    "vidara" -> Vidara().getUrl(btn.url, "$mainUrl/", subSink, linkSink)
+                    "hdplay4u" -> {
+                        // the button code is the watch key: tt123:movie:0:0 / tt123:tv:1:2
+                        HDPlay4U().getUrl(
+                            if (btn.code.isNotBlank()) btn.code else btn.url,
+                            "$mainUrl/", subSink, linkSink
+                        )
+                    }
+                    "streamhg" -> {
+                        // the direct mirror 401s; the wrapper proxy names the live mirror
+                        val mirror = VersePlayResolver.streamHgMirror(btn.code, type, tmdbId, season, episode)
+                        if (mirror != null) {
+                            StreamHG().getUrl(mirror, "$mainUrl/", subSink, linkSink)
+                        }
+                    }
+                }
+            }
         }
-        // Wyzie caption index by IMDb id (same source the NetOut player uses)
+
+        // 4) Vidly (sealed session token, every server in one payload)
         runCatching {
             val imdbId = mapper.readValue<TmdbExternalIds>(
                 app.get("$TMDB/$type/$tmdbId/external_ids?api_key=$TMDB_KEY").text
             ).imdbId
+            VidlyResolver.links(type, tmdbId, season, episode, imdbId).forEach { link ->
+                push(
+                    "Vidly",
+                    "Vidly ${link.label}".trim(),
+                    link.url,
+                    link.quality,
+                    isMp4 = link.type == "mp4"
+                )
+            }
+            // Wyzie caption index by IMDb id (same source the NetOut player uses)
             NetOutResolver.wyzieSubs(imdbId, type, season, episode).forEach { pushSub(it.label, it.url) }
+        }
+
+        // NetOut subtitle files from the api repo (every layout it ships)
+        runCatching {
+            NetOutResolver.subtitles(type, tmdbId, season, episode).forEach { pushSub(it.label, it.url) }
         }
         return true
     }
@@ -383,7 +466,7 @@ data class TmdbEpisode(
     @JsonProperty("episode_number") val episodeNumber: Int? = null
 )
 
-/** backdrop + logo picked with the language priority used across FlixVerse providers. */
+/** backdrop + logo picked with the language priority used across this repo. */
 data class TmdbArt(val backdrop: String?, val logo: String?)
 
 fun TmdbMovieDetails.pickArt() = images.pickArt(backdropPath)

@@ -8,5 +8,12 @@ import com.lagradost.cloudstream3.plugins.Plugin
 class FlixHubPlugin : Plugin() {
     override fun load(context: Context) {
         registerMainAPI(FlixHubProvider())
+        // iframe extractors used by the VersePlay server buttons
+        registerExtractorAPI(VSharedPlayer())
+        registerExtractorAPI(FileSunny())
+        registerExtractorAPI(TodayFiles())
+        registerExtractorAPI(StreamHG())
+        registerExtractorAPI(Vidara())
+        registerExtractorAPI(HDPlay4U())
     }
 }
