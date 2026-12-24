@@ -23,23 +23,23 @@
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/CineStream.cs3",
         "status": 1,
-        "version": 1,
+        "version": 2,
         "name": "CineStream",
         "internalName": "CineStream",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "CineStream movies and series (TMDB catalog, multi-server streams)",
-        "fileSize": 49383,
+        "fileSize": 49623,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
-        "language": "en",
+        "language": "hi",
         "tvTypes": [
             "Movie",
             "TvSeries"
         ],
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/CineStream/icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-ba07e67f66ff238b5434cd2aa4d374b1a1193119effe771622a5759d3ec07371"
+        "fileHash": "sha256-eebeaa5ad5ab7af3ae43681716045a42fe880e5d74f286a3667ddcecd486722d"
     },
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/Einthusan.cs3",
