@@ -47,7 +47,8 @@ class HDHub4uProvider : MainAPI() {
             """(?i)(hubcloud\.|hubdrive\.|hubcdn\.|greenmotors\.|hblinks\.lol|gofile\.io""" +
                 """|vidaraa\.cc|ogbnequ\.store|hdplay4u\.|playdrive\.vip|play4u\.org""" +
                 """|hdstream4u\.com|hubstream\.art|upns\.live|streamtape|multicloudlinks\.""" +
-                """|4khdhub\.|advtpe\.com|streamwire\.net|linkrit\.com|linkscare\.net)"""
+                """|4khdhub\.|advtpe\.com|streamwire\.net|linkrit\.com|linkscare\.net""" +
+                """|shavetape\.|dood\.)"""
         )
 
         /** watch-online platforms that serve __PA_PLAY__ / __PA_SERIES__ metadata. */
@@ -60,6 +61,18 @@ class HDHub4uProvider : MainAPI() {
 
         /** Second watch server ("2" button). */
         private val WATCH2_HOST = Regex("""(?i)(vidaraa\.cc|ogbnequ\.store|advtpe\.com)""")
+
+        /** "S01E03" / "S01.E03" episode marker inside a file name. */
+        private val SXXEYY = Regex("""(?i)S\d{1,2}[. _-]?E(\d{1,3})""")
+
+        /** "[EPISODE 1-4]" / "[EPISODE 5-07]" joined-range group markers. */
+        private val RANGE_MARKER = Regex("""(?i)\[\s*EP?I?SODES?\s*(\d{1,3})\s*(?:[–—-]+\s*(\d{1,3}))?\s*]""")
+
+        /** button labels that open a per-episode link list. */
+        private val SINGLE_EP_LABEL = Regex("""(?i)single\s*episode|episode\s*wise""")
+
+        /** a row that starts with a pixel quality ("480p ...", "1080p ..."). */
+        private val QUALITY_ROW = Regex("""(?i)^[^a-z]{0,12}(?:480|720|1080|2160|1440|360)[pP]?\b""")
 
         private val EPISODE_TEXT = Regex("""(?i)ep?i?sode\s*[–—-]?\s*(\d+)""")
 
@@ -357,6 +370,10 @@ class HDHub4uProvider : MainAPI() {
         }
 
         val rows = LinkedHashMap<Int, MutableList<Pair<String, String>>>()
+        // joined episode groups ("[EPISODE 1-4]" files) keep their site name and
+        // never take per-episode TMDB/PA metadata - a joined file is not one
+        // TMDB episode
+        val joinedNames = HashMap<Int, String>()
         var currentEp: Int? = null
         rowList.forEach { (rowText, links) ->
             val epFromText = EPISODE_TEXT.find(rowText)?.groupValues?.get(1)?.toIntOrNull()
@@ -402,6 +419,85 @@ class HDHub4uProvider : MainAPI() {
                 }
             }
         }
+        // joined episode-range markers (cartel shape): a "[EPISODE 1-4]"
+        // paragraph starts a group and the h3/h4/h5 rows after it (until the
+        // next marker) hold that group's files - the site packs several
+        // episodes into ONE joined file per quality. The group's episode
+        // number is the range start and joinedNames keeps the site name.
+        if (rows.isEmpty()) {
+            var group: Int? = null
+            doc.select("p, h3, h4, h5").forEach { el ->
+                val marker = RANGE_MARKER.find(el.text())
+                if (marker != null) {
+                    val from = marker.groupValues[1].toIntOrNull() ?: return@forEach
+                    val to = marker.groupValues[2].toIntOrNull() ?: from
+                    group = from
+                    joinedNames[from] = if (to > from) "Episode $from-$to" else "Episode $from"
+                } else if (el.tagName() == "h3" || el.tagName() == "h4" || el.tagName() == "h5") {
+                    group?.let { g ->
+                        val links = el.select("a[href]").mapNotNull { a ->
+                            val href = fixUrlNull(a.attr("href")) ?: return@mapNotNull null
+                            val label = a.text().trim()
+                            if (label.isBlank() || !TARGET_HOST.containsMatchIn(href)) return@mapNotNull null
+                            label to href
+                        }
+                        if (links.isNotEmpty()) rows.getOrPut(g) { mutableListOf() }.addAll(links)
+                    }
+                }
+            }
+        }
+
+        // per-episode link lists behind quality buttons (punisher / sabrina /
+        // earth-at-night shapes): "Single Episode Links" / "Episode Wise
+        // Links" anchors - or, when no such label exists, the greenmotors
+        // anchors of plain quality rows - open an hblinks archive that lists
+        // every episode (Name.S01E03 p rows or "Episode 3 - Drive | Watch"
+        // h3 rows). The first archive is probed; only a real per-episode
+        // list (>= 2 entries) expands the rest - pack and single-file
+        // archives leave the rows empty for the shapes below.
+        if (rows.isEmpty()) {
+            val labeled = rowList.flatMap { (_, links) ->
+                links.filter { SINGLE_EP_LABEL.containsMatchIn(it.first) }
+            }
+            val candidates = if (labeled.isNotEmpty()) {
+                labeled
+            } else {
+                rowList.flatMap { (rowText, links) ->
+                    if (QUALITY_ROW.containsMatchIn(rowText) && !rowText.contains("Pack", true)) {
+                        links.filter {
+                            !it.first.equals("GDTOT", true) &&
+                                (it.second.contains("greenmotors", true) || it.second.contains("hblinks", true))
+                        }
+                    } else emptyList()
+                }.distinctBy { it.second }
+            }
+            val archives = candidates.amap { (_, href) ->
+                runCatching { HubResolver.archiveUrls(href, mainUrl) }.getOrDefault(emptyList())
+            }.flatten().distinct()
+            if (archives.isNotEmpty()) {
+                val probe = archiveEpisodeEntries(archives.first())
+                if (probe.size >= 2) {
+                    val merged = LinkedHashMap<Int, MutableList<String>>()
+                    probe.forEach { (ep, links) -> merged.getOrPut(ep) { mutableListOf() }.addAll(links) }
+                    archives.drop(1).amap { archiveEpisodeEntries(it) }.forEach { entries ->
+                        entries.forEach { (ep, links) -> merged.getOrPut(ep) { mutableListOf() }.addAll(links) }
+                    }
+                    if (merged.size >= 2) {
+                        merged.forEach { (ep, links) ->
+                            rows[ep] = links.distinct().map { "Episode $ep" to it }.toMutableList()
+                        }
+                        // per-episode watch player urls (punisher "WATCH ONLINE" button)
+                        buttons.firstOrNull { PA_HOST.containsMatchIn(it.second) }?.second?.let { pa ->
+                            val base = pa.trimEnd('/')
+                            rows.keys.sorted().forEach { ep ->
+                                rows[ep]!!.add("Watch Online" to "$base/ep-" + "%02d".format(ep))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // quality-row layout (black-warrant shape): every episode is ONE row
         // "720p – Drive | Instant | Watch" (watch behind greenmotors, no
         // /ep-N/ anywhere) followed by an extra-quality row "1080p – Drive |
@@ -568,8 +664,11 @@ class HDHub4uProvider : MainAPI() {
                         if (looksBare) null else realName
                     }
                 }
-                val meta = paEpisodes?.get(ep.toString())
-                val tmeta = tmdbEps?.get(ep)
+                // joined groups ("[EPISODE 1-4]" files) never take per-episode
+                // TMDB/PA metadata: a joined file is not one TMDB episode
+                val joined = joinedNames[ep]
+                val meta = if (joined == null) paEpisodes?.get(ep.toString()) else null
+                val tmeta = if (joined == null) tmdbEps?.get(ep) else null
                 val download = links.filter { !WATCH_HOST.containsMatchIn(it.second) && !WATCH2_HOST.containsMatchIn(it.second) && !Resolver4K.is4k(it.second) }
                     .map { it.second }
                 val watch = links.filter { WATCH_HOST.containsMatchIn(it.second) }.map { it.second }
@@ -584,17 +683,20 @@ class HDHub4uProvider : MainAPI() {
                 newEpisode(files.toJson()) {
                     this.season = season
                     this.episode = ep
-                    // episode title source order: website text -> TMDB -> "Episode N"
-                    this.name = siteEpTitle?.trim()
+                    // episode title source order: joined site name -> website text -> TMDB -> "Episode N"
+                    this.name = joined
+                        ?: siteEpTitle?.trim()
                         ?: tmeta?.name?.takeIf { it.isNotBlank() }
                         ?: meta?.title?.takeIf { it.isNotBlank() }
                         ?: "Episode $ep"
-                    this.description = tmeta?.overview?.takeIf { it.isNotBlank() }
-                        ?: meta?.overview?.takeIf { it.isNotBlank() }
-                    // air date goes to Cloudstream's own episode date field
-                    tmeta?.airDate?.takeIf { it.isNotBlank() }?.let { d -> this.addDate(d, "yyyy-MM-dd") }
-                    this.posterUrl = tmeta?.stillPath?.takeIf { it.isNotBlank() }?.let { "https://image.tmdb.org/t/p/w500$it" }
-                        ?: meta?.still
+                    if (joined == null) {
+                        this.description = tmeta?.overview?.takeIf { it.isNotBlank() }
+                            ?: meta?.overview?.takeIf { it.isNotBlank() }
+                        // air date goes to Cloudstream's own episode date field
+                        tmeta?.airDate?.takeIf { it.isNotBlank() }?.let { d -> this.addDate(d, "yyyy-MM-dd") }
+                        this.posterUrl = tmeta?.stillPath?.takeIf { it.isNotBlank() }?.let { "https://image.tmdb.org/t/p/w500$it" }
+                            ?: meta?.still
+                    }
                 }
             }
 
@@ -626,6 +728,39 @@ class HDHub4uProvider : MainAPI() {
         val html = app.get(watchUrl, headers = headers).text
         Seal.extractJson(html, "window.__PA_SERIES__")?.let { mapper.treeToValue(it, PaSeries::class.java) }
     }.getOrNull()
+
+    /**
+     * One hblinks archive page -> its per-episode entries: episode number ->
+     * playable links. Two layouts exist: p/td rows whose text carries a
+     * Name.S01E03 / Name.S01.E03 file name (punisher shape) and "Episode 3
+     * - Drive | Watch" h3 rows (sabrina shape). Links no registered
+     * extractor can play (gdtot, zippyshare, malformed file-name pseudo
+     * urls) are dropped.
+     */
+    private suspend fun archiveEpisodeEntries(archiveUrl: String): Map<Int, List<String>> = runCatching {
+        val doc = app.get(archiveUrl, headers = HubResolver.ua).document
+        val out = LinkedHashMap<Int, MutableList<String>>()
+
+        fun takeLinks(el: org.jsoup.nodes.Element): List<String> =
+            el.select("a[href]").mapNotNull { a ->
+                val href = a.attr("abs:href").ifBlank { a.attr("href") }
+                if (href.startsWith("http") && TARGET_HOST.containsMatchIn(href) &&
+                    !href.contains("hblinks", true)
+                ) href else null
+            }.distinct()
+
+        doc.select("p, td").forEach { el ->
+            val ep = SXXEYY.find(el.text())?.groupValues?.get(1)?.toIntOrNull() ?: return@forEach
+            takeLinks(el).forEach { out.getOrPut(ep) { mutableListOf() }.add(it) }
+        }
+        if (out.isEmpty()) {
+            doc.select("h3, h4, h5").forEach { h ->
+                val ep = EPISODE_TEXT.find(h.text())?.groupValues?.get(1)?.toIntOrNull() ?: return@forEach
+                takeLinks(h).forEach { out.getOrPut(ep) { mutableListOf() }.add(it) }
+            }
+        }
+        out.mapValues { (_, v) -> v.distinct() }
+    }.getOrDefault(emptyMap())
 
     /**
      * hubdrive.blog/packs/<id> page -> (episode number, /file/<id>) pairs. The

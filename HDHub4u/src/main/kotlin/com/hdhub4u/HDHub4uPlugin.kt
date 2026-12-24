@@ -33,6 +33,7 @@ class HDHub4uPlugin : Plugin() {
         registerExtractorAPI(FileBee())     // filebee.* (same platform)
         registerExtractorAPI(AdvTape())      // advtpe.com watch / player-2 (tape family)
         registerExtractorAPI(StreamWire())   // streamwire.net watch links (tape family)
+        registerExtractorAPI(ShaveTape())    // shavetape.cash watch links (tape family)
         registerExtractorAPI(Linkrit())      // linkrit.com/view direct mirrors
         registerExtractorAPI(Linkscare())    // linkscare.net/view direct mirrors
         // 4khdhub.* pages are Resolver4K's own territory (provider routes

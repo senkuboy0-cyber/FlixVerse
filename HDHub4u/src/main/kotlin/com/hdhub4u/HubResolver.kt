@@ -140,6 +140,23 @@ object HubResolver {
     }
 
     /**
+     * The hblinks ARCHIVE urls behind a button, WITHOUT expanding them:
+     * greenmotors -> its decoded target when that is an hblinks archive; an
+     * hblinks url -> itself. The per-episode fallback in the provider fetches
+     * these pages itself (targets() would already expand an archive into its
+     * files and lose the episode structure).
+     */
+    suspend fun archiveUrls(link: String, mainUrl: String): List<String> {
+        val target = when {
+            Resolver4K.is4k(link) -> null
+            link.contains("hblinks", true) -> link
+            link.contains("greenmotors", true) -> decodeGreen(link, mainUrl)
+            else -> null
+        } ?: return emptyList()
+        return if (target.contains("hblinks", true)) listOf(target) else emptyList()
+    }
+
+    /**
      * Resolves every link of one movie/episode with the dedup rules and
      * dispatches the final targets to the registered extractors:
      * watch/iframe sources first (in parallel), then the download hosts

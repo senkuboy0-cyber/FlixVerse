@@ -762,6 +762,13 @@ class StreamWire : TapeFamily() {
     override var mainUrl = "streamwire.net"
 }
 
+/** shavetape.cash - tape clone behind hdhub4u watch-online buttons of joined posts. */
+class ShaveTape : TapeFamily() {
+    override var name = "ShaveTape"
+    override var mainUrl = "shavetape.cash"
+}
+
+
 // ─────────────────────────────────────────────────────────────
 // Linkrit / Linkscare  (linkrit.com/view/<code>, linkscare.net/view/<code>)
 //
