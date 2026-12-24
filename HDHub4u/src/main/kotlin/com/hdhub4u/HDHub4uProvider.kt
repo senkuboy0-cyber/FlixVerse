@@ -37,6 +37,9 @@ class HDHub4uProvider : MainAPI() {
     )
 
     companion object {
+        /** HubFile label of the links collected from a 4khdhub series page */
+        private const val FOURK_LABEL = "4KHdHub"
+
         private const val SEARCH_API =
             "https://search.pingora.fyi/collections/post/documents/search"
 
@@ -438,7 +441,7 @@ class HDHub4uProvider : MainAPI() {
         val fourkUrl = buttons.firstOrNull { Regex("""(?i)4khdhub\.""").containsMatchIn(it.second) }?.second
         val fourkEps = fourkUrl?.let { fourkEpisodeLinks(it) }
         fourkEps?.forEach { (ep, links) ->
-            rows[ep]?.addAll(links.map { "4K" to it })
+            rows[ep]?.addAll(links.map { FOURK_LABEL to it })
         }
 
         // TMDB episode metadata (title / description / air date / still) for
@@ -454,7 +457,9 @@ class HDHub4uProvider : MainAPI() {
 
         val episodes = rows.entries
             .sortedWith(compareBy({ it.key }))
-            .map { (ep, links) ->
+            .map { (ep, allLinks) ->
+                // 4khdhub links are kept apart so their source names can be prefixed
+                val (fourk, links) = allLinks.partition { it.first == FOURK_LABEL }
                 val meta = paEpisodes?.get(ep.toString())
                 val tmeta = tmdbEps?.get(ep)
                 val download = links.filter { !WATCH_HOST.containsMatchIn(it.second) && !WATCH2_HOST.containsMatchIn(it.second) }
@@ -465,6 +470,7 @@ class HDHub4uProvider : MainAPI() {
                     if (download.isNotEmpty()) add(HubFile("Episode $ep", download))
                     if (watch.isNotEmpty()) add(HubFile("Watch Online", watch))
                     if (watch2.isNotEmpty()) add(HubFile("Watch 2", watch2))
+                    if (fourk.isNotEmpty()) add(HubFile(FOURK_LABEL, fourk.map { it.second }))
                 }
                 newEpisode(files.toJson()) {
                     this.season = season
@@ -570,7 +576,8 @@ class HDHub4uProvider : MainAPI() {
     ): Boolean {
         val files = runCatching { parseJson<List<HubFile>>(data) }.getOrNull().orEmpty()
         if (files.isEmpty()) return false
-        HubResolver.resolveAll(files.flatMap { it.links }, mainUrl, subtitleCallback, callback)
+        val fourkLinks = files.filter { it.label == FOURK_LABEL }.flatMap { it.links }.toSet()
+        HubResolver.resolveAll(files.flatMap { it.links }, mainUrl, subtitleCallback, callback, fourkLinks)
         return true
     }
 }
