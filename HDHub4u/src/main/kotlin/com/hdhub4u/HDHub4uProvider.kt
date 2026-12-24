@@ -410,7 +410,8 @@ class HDHub4uProvider : MainAPI() {
         // starts a new episode; 1080p/4K extra rows and pack rows
         // ("480p Pack [750MB]", "720p x264 [4.9GB]") merge or drop.
         if (rows.isEmpty()) {
-            val startsEp = Regex("""(?i)^[^a-z]*(480|720)p?\b.*\b(drive|instant|watch)\b""").containsMatchIn
+            val startsEp: (String) -> Boolean =
+                Regex("""(?i)^[^a-z]*(480|720)p?\b.*\b(drive|instant|watch)\b""").containsMatchIn
             val epCount = rowList.count { (text, links) -> links.isNotEmpty() && startsEp(text) }
             // only when the count looks like episodes (>= 2 same-shape rows),
             // never for a single loose quality button (that's a movie page)
@@ -496,7 +497,7 @@ class HDHub4uProvider : MainAPI() {
         // movie's; loading it as a single playable entry per quality keeps
         // the post usable instead of showing an empty series.
         if (rows.isEmpty()) {
-            val packButtons = rowList.flatMap { it.second } +
+            val packButtons = rowList.flatMap { (_, links) -> links.map { it.second } } +
                 buttons.filter { TARGET_HOST.containsMatchIn(it.second) }.map { it.second }
             if (packButtons.isNotEmpty()) {
                 val files = buildList {

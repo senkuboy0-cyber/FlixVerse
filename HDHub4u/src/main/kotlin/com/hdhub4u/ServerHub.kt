@@ -734,9 +734,10 @@ open class TapeFamily : ExtractorApi() {
             } ?: GET_VIDEO.find(html)?.value ?: return
             val direct = "${getBaseUrl(page.url)}/" + link.removePrefix("/") + "&stream=1"
             // the token is ip-bound and short-lived: use it right away,
-            // following redirects to the final media url
+            // following redirects to the final media url (okhttp follows
+            // them by default)
             val final = runCatching {
-                app.get(direct, referer = page.url, allowRedirects = true).url
+                app.get(direct, referer = page.url).url
             }.getOrNull() ?: return
             if (final == direct || !final.startsWith("http")) return
             // clones answer 404 pages for datacenter ips; only emit when a
@@ -795,10 +796,10 @@ open class LinkritBase : ExtractorApi() {
             // 3) otherwise the landing is a file page on another supported
             //    host (hubdrive / hubcloud / filepress families) - dispatch it
             runCatching {
-                loadExtractor(landed, url, subtitleCallback, callback)
+                com.lagradost.cloudstream3.utils.loadExtractor(landed, url, subtitleCallback, callback)
             }
             if (finalUrl != landed) runCatching {
-                loadExtractor("https://$finalUrl", url, subtitleCallback, callback)
+                com.lagradost.cloudstream3.utils.loadExtractor("https://$finalUrl", url, subtitleCallback, callback)
             }
         } catch (_: Exception) {
             // nothing emitted
