@@ -290,16 +290,16 @@ class HDHub4uProvider : MainAPI() {
         // 4KHdHub button: routed to Resolver4K at loadLinks time
         val fourkUrl = buttons.firstOrNull { Resolver4K.is4k(it.second) }?.second
         val files = buildList {
-            buttons.mapNotNull { (label, href) ->
+            buttons.forEach { (label, href) ->
                 when {
-                    Resolver4K.is4k(href) -> null // handled by Resolver4K
+                    Resolver4K.is4k(href) -> Unit // handled by Resolver4K
                     WATCH_HOST.containsMatchIn(href) -> add(HubFile("Watch Online", listOf(href)))
                     WATCH2_HOST.containsMatchIn(href) -> add(HubFile("Watch Online", listOf(href)))
                     else -> add(HubFile(label, listOf(href)))
                 }
             }
+            if (fourkUrl != null) add(HubFile("4K", listOf(fourkUrl)))
         }
-        if (fourkUrl != null) files.add(HubFile("4K", listOf(fourkUrl)))
 
         val art = Tmdb.resolve(
             tmdbId = play?.tmdbId,
