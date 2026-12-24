@@ -28,9 +28,13 @@ object VidriftResolver {
     const val EMBED = "https://embed.vidrift.net"
     private const val PARENT = "cinestreams.net"
 
+    // One browser identity everywhere: page, api, and the CDN requests the
+    // player makes - the CDNs 403/404 anything that does not look like this.
+    const val BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
     // Header shape that the WAF in front of /api/* accepts (verified from a real session)
     private val xhrHeaders = mapOf(
-        "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "User-Agent" to BROWSER_UA,
         "sec-ch-ua" to "\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"",
         "sec-ch-ua-mobile" to "?0",
         "sec-ch-ua-platform" to "\"Windows\"",
@@ -45,7 +49,7 @@ object VidriftResolver {
     // navigation a real browser sends when the site loads the player
     // (User-Agent + Referer alone are NOT enough - verified live).
     private val docHeaders = mapOf(
-        "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "User-Agent" to BROWSER_UA,
         "sec-ch-ua" to "\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"",
         "sec-ch-ua-mobile" to "?0",
         "sec-ch-ua-platform" to "\"Windows\"",
