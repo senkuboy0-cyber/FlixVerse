@@ -62,6 +62,27 @@
         "fileHash": "sha256-525a5a931ce8551e7bd81defb6f46c49eea76da30e527b482d65f6f864d57628"
     },
     {
+        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/FlixHub.cs3",
+        "status": 1,
+        "version": 1,
+        "name": "FlixHub",
+        "internalName": "FlixHub",
+        "authors": [
+            "senkuboy0-cyber"
+        ],
+        "description": "FlixHub movies, series and K-dramas (flixhub.us catalog, multi-server streams)",
+        "fileSize": 61747,
+        "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
+        "language": "hi",
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/FlixHub/icon.png",
+        "apiVersion": 1,
+        "fileHash": "sha256-b9544682a2a9bdc2dd5d937f63d2fb48c6bc9e638c38b0ae5155f9f7a2ddddcf"
+    },
+    {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/FourKHDHub.cs3",
         "status": 1,
         "version": 8,
