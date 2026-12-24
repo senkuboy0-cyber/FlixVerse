@@ -19,7 +19,7 @@ import org.json.JSONObject
  *    which answers { success, source, maxRes, streams: [{name, url, proxyUrl, type, provider}], subtitles: [] }.
  *    Each stream is one language variant ("Tamil", "Hindi", "Multi-audio", ...).
  *    The player's rule is url = s.url || s.proxyUrl (proxy urls also start with / or e1.saltmeadow.link).
- * 4. The /api/* endpoints sit behind the Cloudflare WAF: only requests with the
+ * 4. The /api endpoints sit behind the Cloudflare WAF: only requests with the
  *    full browser header set get through (a bare curl gets a 403 block page).
  */
 object VidriftResolver {
