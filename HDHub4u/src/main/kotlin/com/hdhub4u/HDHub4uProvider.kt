@@ -410,8 +410,9 @@ class HDHub4uProvider : MainAPI() {
         // starts a new episode; 1080p/4K extra rows and pack rows
         // ("480p Pack [750MB]", "720p x264 [4.9GB]") merge or drop.
         if (rows.isEmpty()) {
-            val startsEp: (String) -> Boolean =
-                Regex("""(?i)^[^a-z]*(480|720)p?\b.*\b(drive|instant|watch)\b""").containsMatchIn
+            val startsEp: (String) -> Boolean = { text ->
+                Regex("""(?i)^[^a-z]*(480|720)p?\b.*\b(drive|instant|watch)\b""").containsMatchIn(text)
+            }
             val epCount = rowList.count { (text, links) -> links.isNotEmpty() && startsEp(text) }
             // only when the count looks like episodes (>= 2 same-shape rows),
             // never for a single loose quality button (that's a movie page)
