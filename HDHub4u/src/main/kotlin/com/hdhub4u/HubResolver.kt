@@ -109,6 +109,21 @@ object HubResolver {
         }.firstOrNull { Regex("""/drive/|/box/""").containsMatchIn(it) }
     }
 
+    private val FOURK_PAGE = Regex("""(?i)4khdhub\.""")
+
+    /** same link with "4KHdHub • " in front of its name */
+    @Suppress("DEPRECATION")
+    private fun fourkNamed(link: ExtractorLink): ExtractorLink = ExtractorLink(
+        source = link.source,
+        name = "4KHdHub • ${link.name}",
+        url = link.url,
+        referer = link.referer,
+        quality = link.quality,
+        headers = link.headers,
+        extractorData = link.extractorData,
+        type = link.type
+    )
+
     /**
      * Expands one button link into its real target urls.
      * greenmotors -> target (hblinks or direct); hblinks -> targets; else as-is.
@@ -130,12 +145,20 @@ object HubResolver {
         links: List<String>,
         mainUrl: String,
         subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit
+        callback: (ExtractorLink) -> Unit,
+        fourkLinks: Set<String> = emptySet()
     ) = coroutineScope {
         // 1) expand every button in parallel
-        val expanded = links.distinct().amap { link ->
-            runCatching { targets(link, mainUrl) }.getOrDefault(emptyList())
-        }.flatten().distinct()
+        //    and remember whether each target came from 4khdhub
+        val found = links.distinct().amap { link ->
+            val isFourk = link in fourkLinks || FOURK_PAGE.containsMatchIn(link)
+            runCatching { targets(link, mainUrl) }.getOrDefault(emptyList()).map { it to isFourk }
+        }.flatten()
+        val expanded = found.map { it.first }.distinct()
+        // a target the site itself also links keeps its normal name
+        val (fromFourk, fromSite) = found.partition { it.second }
+        val fourkKeys = fromFourk.map { targetKey(it.first) }.toMutableSet()
+        fourkKeys.removeAll(fromSite.map { targetKey(it.first) }.toSet())
 
         // 2) split by family
         val directClouds = expanded.filter { Regex("""(?i)hubcloud\.""").containsMatchIn(it) }
@@ -146,10 +169,15 @@ object HubResolver {
         //    unless the very same drive/box is already a direct target (then
         //    the direct url is used and the inner one is not dispatched again)
         val directKeys = directClouds.map { targetKey(it) }.toSet()
-        val innerClouds = hubDrives.amap { drive ->
+        val inner = hubDrives.amap { drive ->
             runCatching { hubDriveInnerCloud(drive) }.getOrNull()
                 ?.takeIf { targetKey(it) !in directKeys }
-        }.filterNotNull().distinctBy { targetKey(it) }
+                ?.let { it to (targetKey(drive) in fourkKeys) }
+        }.filterNotNull()
+        val innerClouds = inner.map { it.first }.distinctBy { targetKey(it) }
+        val (innerFourk, innerSite) = inner.partition { it.second }
+        val innerSiteKeys = innerSite.map { targetKey(it.first) }.toSet()
+        fourkKeys.addAll(innerFourk.map { targetKey(it.first) }.filterNot { it in innerSiteKeys })
 
         // 4) dispatch in two strictly ordered phases:
         //    a) watch/iframe sources run in parallel but are AWAITED fully, so
@@ -163,14 +191,16 @@ object HubResolver {
         val seenKeys: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
         suspend fun dispatch(target: String) {
             if (!seenKeys.add(targetKey(target))) return
+            val linkCallback: (ExtractorLink) -> Unit =
+                if (targetKey(target) in fourkKeys) { link -> callback(fourkNamed(link)) } else callback
             runCatching {
                 // multicloudlinks hands out per-file subdomains (new3., viking.,
                 // pixeldra., ...) that no loadExtractor prefix can match, so the
                 // page url is resolved by the extractor class directly
                 if (Regex("""(?i)multicloudlinks\.""").containsMatchIn(target)) {
-                    Multicloudlinks().getUrl(target, "$mainUrl/", subtitleCallback, callback)
+                    Multicloudlinks().getUrl(target, "$mainUrl/", subtitleCallback, linkCallback)
                 } else {
-                    loadExtractor(target, "$mainUrl/", subtitleCallback, callback)
+                    loadExtractor(target, "$mainUrl/", subtitleCallback, linkCallback)
                 }
             }
         }
