@@ -31,7 +31,7 @@ data class CinePayload(
 class CineStreamProvider : MainAPI() {
     override var mainUrl = "https://cinestreams.net"
     override var name = "CineStream"
-    override var lang = "en"
+    override var lang = "hi"
     override val hasMainPage = true
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
 
@@ -213,19 +213,33 @@ class CineStreamProvider : MainAPI() {
             if (url.isNullOrBlank() || !url.startsWith("http")) return
             if (!seenSubs.add(url)) return
             subtitleCallback(
-                newSubtitleFile(label?.trim()?.takeIf { it.isNotEmpty() } ?: "Subtitles", url)
+                newSubtitleFile(label?.trim()?.takeIf { it.isNotEmpty() } ?: "Subtitles", url) {
+                    // /api/subtitles is behind the same WAF: 403 without a browser UA (verified live)
+                    this.headers = mapOf(
+                        "User-Agent" to VidriftResolver.BROWSER_UA,
+                        "Referer" to "${VidriftResolver.EMBED}/"
+                    )
+                }
             )
         }
 
         val seenUrls = java.util.Collections.synchronizedSet(HashSet<String>())
-        suspend fun push(server: String, label: String, url: String?, qualityName: String? = null) {
+        suspend fun push(server: String, label: String, url: String?, qualityName: String? = null, isMp4: Boolean = false) {
             if (url.isNullOrBlank() || !url.startsWith("http")) return
             if (!seenUrls.add(url)) return
             callback(
-                newExtractorLink(server, label, url, ExtractorLinkType.VIDEO) {
+                newExtractorLink(
+                    server, label, url,
+                    if (isMp4) ExtractorLinkType.VIDEO else ExtractorLinkType.M3U8
+                ) {
                     this.quality = getQualityFromName(qualityName ?: label)
-                    // same-origin proxy urls (e.g. /api/orion/...) only play with the embed as referer
-                    if (url.startsWith(VidriftResolver.EMBED)) this.referer = "${VidriftResolver.EMBED}/"
+                    // Verified live on every server: the CDNs serve the m3u8
+                    // only to browser requests with the embed as referer -
+                    // Lyra 404s without the referer, Titan/Atlas hosts 403
+                    // without the browser UA, and the embed's own proxies
+                    // (e.g. /api/orion/..., /api/proxy/hls) need both.
+                    this.headers = mapOf("User-Agent" to VidriftResolver.BROWSER_UA)
+                    this.referer = "${VidriftResolver.EMBED}/"
                 }
             )
         }
@@ -258,7 +272,7 @@ class CineStreamProvider : MainAPI() {
                             res.streams.size > 1 -> "$server ${i + 1}"
                             else -> server
                         }
-                        push(server, label, url, qualityName)
+                        push(server, label, url, qualityName, isMp4 = s.type == "mp4")
                     }
                 }
             }
