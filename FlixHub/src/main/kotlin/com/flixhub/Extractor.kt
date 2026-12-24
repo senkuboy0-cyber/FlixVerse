@@ -202,7 +202,7 @@ open class StreamHG : ExtractorApi() {
         parseEmbedPage(html, origin, subtitleCallback, callback)
     }
 
-    private fun parseEmbedPage(
+    private suspend fun parseEmbedPage(
         html: String,
         base: String,
         subtitleCallback: (SubtitleFile) -> Unit,
