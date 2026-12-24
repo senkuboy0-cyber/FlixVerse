@@ -9,6 +9,8 @@ import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.newSubtitleFile
 import com.lagradost.cloudstream3.utils.*
 import org.json.JSONObject
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.security.MessageDigest
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
@@ -292,8 +294,9 @@ class Vidara : ExtractorApi() {
                     "Referer" to "$base/e/$fileCode",
                     "Content-Type" to "application/json"
                 ),
-                // raw JSON body - a map body would be form-encoded instead
-                data = "{\"filecode\":\"$fileCode\",\"device\":\"web\",\"codecs\":[]}"
+                // raw JSON body - the data parameter would form-encode instead
+                requestBody = "{\"filecode\":\"$fileCode\",\"device\":\"web\",\"codecs\":[]}"
+                    .toRequestBody("application/json".toMediaType())
             ).text
         } catch (_: Exception) {
             null
