@@ -1,8 +1,8 @@
 // use an integer for version numbers
-version = 1
+version = 2
 
 cloudstream {
-    language = "en"
+    language = "hi"
     description = "CineStream movies and series (TMDB catalog, multi-server streams)"
     authors = listOf("senkuboy0-cyber")
 

@@ -19,8 +19,10 @@ import org.json.JSONObject
  *    which answers { success, source, maxRes, streams: [{name, url, proxyUrl, type, provider}], subtitles: [] }.
  *    Each stream is one language variant ("Tamil", "Hindi", "Multi-audio", ...).
  *    The player's rule is url = s.url || s.proxyUrl (proxy urls also start with / or e1.saltmeadow.link).
- * 4. The /api endpoints sit behind the Cloudflare WAF: only requests with the
- *    full browser header set get through (a bare curl gets a 403 block page).
+ * 4. The embed page AND the /api endpoints sit behind the Cloudflare WAF:
+ *    both only answer to the full browser header set (sec-ch-ua, sec-fetch,
+ *    ...) - User-Agent + Referer alone get a 403 block page (verified live).
+ *    The /api endpoints additionally only speak HTTP/2, which OkHttp does.
  */
 object VidriftResolver {
     const val EMBED = "https://embed.vidrift.net"
@@ -39,28 +41,30 @@ object VidriftResolver {
         "Sec-Fetch-Site" to "same-origin"
     )
 
-    // The embed document itself is not WAF-gated; normal browser-ish headers are enough
+    // The embed page is rejected with 403 unless it looks like the iframe
+    // navigation a real browser sends when the site loads the player
+    // (User-Agent + Referer alone are NOT enough - verified live).
     private val docHeaders = mapOf(
         "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "sec-ch-ua" to "\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"",
+        "sec-ch-ua-mobile" to "?0",
+        "sec-ch-ua-platform" to "\"Windows\"",
         "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
         "Accept-Language" to "en-US,en;q=0.9",
-        "Referer" to "https://$PARENT/"
+        "Referer" to "https://$PARENT/",
+        "Sec-Fetch-Dest" to "iframe",
+        "Sec-Fetch-Mode" to "navigate",
+        "Sec-Fetch-Site" to "cross-site",
+        "Upgrade-Insecure-Requests" to "1"
     )
 
-    /** Display names copied from the player's own providerLabel() map. */
+    /** Display names copied from the player's own providerLabel() map; unknown names fall back to capitalized ids. */
     private val serverLabels = mapOf(
         "bigbang" to "BigBang", "polaris" to "Polaris", "vexon" to "Vexon", "evion" to "Evion",
         "orion" to "Orion", "prime" to "Prime", "turbo" to "Turbo", "selfhost" to "Direct",
         "cine" to "Cine", "comet" to "Comet", "atlas" to "Atlas", "anime" to "Anime",
         "animedub" to "Anime Dub", "titan" to "Titan", "lyra" to "Lyra", "vela" to "Vela",
         "iarch" to "Hindi"
-    )
-
-    /** All names the player script can end up with in its provider cascade. */
-    private val knownProviders = setOf(
-        "orion", "vela", "titan", "atlas", "lyra", "iarch",
-        "saturn", "mars", "vega", "quasar", "night", "turbo", "prime", "cine", "comet",
-        "star", "earth", "selfhost", "vexon", "evion", "polaris"
     )
 
     class SubTrack(
@@ -162,10 +166,15 @@ object VidriftResolver {
         if (!d.vexonUrl.isNullOrBlank()) providers.add("vexon")
         if (!d.selfhostUrl.isNullOrBlank()) providers.add("selfhost")
 
-        d.provider?.trim()?.takeIf { it.isNotEmpty() && it in knownProviders }?.let { hinted ->
-            providers.remove(hinted)
-            providers.add(0, hinted)
-        }
+        // Whatever provider the embed page hints at goes first - including
+        // names this build has never seen, so brand new servers work without
+        // an extension update.
+        d.provider?.trim()?.lowercase()
+            ?.takeIf { it.isNotEmpty() && it.matches(Regex("[a-z0-9_-]+")) }
+            ?.let { hinted ->
+                providers.remove(hinted)
+                providers.add(0, hinted)
+            }
 
         // off: providers disabled for this title; the hinted provider survives anyway (player rule)
         return providers.filter { p -> p !in d.off || p == d.provider }
