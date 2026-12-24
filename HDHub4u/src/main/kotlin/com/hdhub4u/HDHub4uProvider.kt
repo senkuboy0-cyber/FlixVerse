@@ -47,7 +47,7 @@ class HDHub4uProvider : MainAPI() {
             """(?i)(hubcloud\.|hubdrive\.|hubcdn\.|greenmotors\.|hblinks\.lol|gofile\.io""" +
                 """|vidaraa\.cc|ogbnequ\.store|hdplay4u\.|playdrive\.vip|play4u\.org""" +
                 """|hdstream4u\.com|hubstream\.art|upns\.live|streamtape|multicloudlinks\.""" +
-                """|4khdhub\.)"""
+                """|4khdhub\.|advtpe\.com|streamwire\.net|linkrit\.com|linkscare\.net)"""
         )
 
         /** watch-online platforms that serve __PA_PLAY__ / __PA_SERIES__ metadata. */
@@ -55,16 +55,23 @@ class HDHub4uProvider : MainAPI() {
 
         /** Every iframe player (metadata only on the PA subset above). */
         private val WATCH_HOST = Regex(
-            """(?i)(hdplay4u\.|playdrive\.vip|play4u\.org|hdstream4u\.com|hubstream\.art|upns\.live)"""
+            """(?i)(hdplay4u\.|playdrive\.vip|play4u\.org|hdstream4u\.com|hubstream\.art|upns\.live|streamwire\.net)"""
         )
 
         /** Second watch server ("2" button). */
-        private val WATCH2_HOST = Regex("""(?i)(vidaraa\.cc|ogbnequ\.store)""")
+        private val WATCH2_HOST = Regex("""(?i)(vidaraa\.cc|ogbnequ\.store|advtpe\.com)""")
 
         private val EPISODE_TEXT = Regex("""(?i)ep?i?sode\s*[–—-]?\s*(\d+)""")
 
-        /** "E01 – Drive | Instant | Watch" style row of older series pages. */
-        private val E_ROW_TEXT = Regex("""(?i)(?:^|[\s|\-–—])E(\d{1,3})(?=$|[\s|\-–—])""")
+        /** "E01 – Drive | Instant | Watch" / "EP-08 [FINAL EP]" style rows. */
+        private val E_ROW_TEXT = Regex(
+            """(?i)(?:^|[\s|\-–—])(?:EP?[-_ ]\s*(\d{1,3})|E(\d{1,3}))(?=$|[\s|\-–—\[])"""
+        )
+
+        /** the episode number an E-row text carries (either capture group). */
+        private fun eRowNumber(text: String): Int? =
+            E_ROW_TEXT.find(text)?.groupValues?.let { (it.getOrNull(1) ?: it.getOrNull(2)) }
+                ?.takeIf { it.isNotBlank() }?.toIntOrNull()
 
         val headers = mapOf(
             "User-Agent" to "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
@@ -353,7 +360,7 @@ class HDHub4uProvider : MainAPI() {
         var currentEp: Int? = null
         rowList.forEach { (rowText, links) ->
             val epFromText = EPISODE_TEXT.find(rowText)?.groupValues?.get(1)?.toIntOrNull()
-                ?: E_ROW_TEXT.find(rowText)?.groupValues?.get(1)?.toIntOrNull()
+                ?: eRowNumber(rowText)
             // /ep-01 watch urls carry no trailing slash
             val epFromUrl = links.firstOrNull {
                 WATCH_HOST.containsMatchIn(it.second) || WATCH2_HOST.containsMatchIn(it.second)
@@ -370,7 +377,7 @@ class HDHub4uProvider : MainAPI() {
         if (rows.isEmpty()) {
             buttons.forEach { (label, href) ->
                 val ep = EPISODE_TEXT.find(label)?.groupValues?.get(1)?.toIntOrNull()
-                    ?: E_ROW_TEXT.find(label)?.groupValues?.get(1)?.toIntOrNull()
+                    ?: eRowNumber(label)
                     ?: Regex("""/ep-(\d+)""").find(href)?.groupValues?.get(1)?.toIntOrNull()
                     ?: return@forEach
                 rows.getOrPut(ep) { mutableListOf() }.add(label to href)
@@ -392,6 +399,33 @@ class HDHub4uProvider : MainAPI() {
                     rows.getOrPut(auto) { mutableListOf() }.addAll(links)
                 } else if (auto > 0) {
                     rows[auto]!!.addAll(links)
+                }
+            }
+        }
+        // quality-row layout (black-warrant shape): every episode is ONE row
+        // "720p – Drive | Instant | Watch" (watch behind greenmotors, no
+        // /ep-N/ anywhere) followed by an extra-quality row "1080p – Drive |
+        // Instant" of the SAME episode. Rule: a row that starts with the
+        // lower quality (480p/720p) AND carries a Drive/Instant/Watch keyword
+        // starts a new episode; 1080p/4K extra rows and pack rows
+        // ("480p Pack [750MB]", "720p x264 [4.9GB]") merge or drop.
+        if (rows.isEmpty()) {
+            val startsEp = Regex("""(?i)^[^a-z]*(480|720)p?\b.*\b(drive|instant|watch)\b""").containsMatchIn
+            val epCount = rowList.count { (text, links) -> links.isNotEmpty() && startsEp(text) }
+            // only when the count looks like episodes (>= 2 same-shape rows),
+            // never for a single loose quality button (that's a movie page)
+            if (epCount >= 2) {
+                var auto = 0
+                rowList.forEach { (rowText, links) ->
+                    if (links.isEmpty()) return@forEach
+                    if (startsEp(rowText)) {
+                        auto += 1
+                        rows.getOrPut(auto) { mutableListOf() }.addAll(links)
+                    } else if (auto > 0) {
+                        // the 1080p/4K extra row of the same episode (pack
+                        // rows before the first episode fall out here too)
+                        rows[auto]!!.addAll(links)
+                    }
                 }
             }
         }
@@ -455,6 +489,46 @@ class HDHub4uProvider : MainAPI() {
             }
         }
 
+        // whole-season pack pages (griha-laxmi shape): no episode rows, no
+        // /packs/ links - only quality buttons ("480p Pack [750MB]" ->
+        // greenmotors archive) that hold the full season as ONE file per
+        // quality. The site marks the post as a series, but the layout is a
+        // movie's; loading it as a single playable entry per quality keeps
+        // the post usable instead of showing an empty series.
+        if (rows.isEmpty()) {
+            val packButtons = rowList.flatMap { it.second } +
+                buttons.filter { TARGET_HOST.containsMatchIn(it.second) }.map { it.second }
+            if (packButtons.isNotEmpty()) {
+                val files = buildList {
+                    packButtons.distinct().forEach { href ->
+                        when {
+                            Resolver4K.is4k(href) -> add(HubFile("4K", listOf(href)))
+                            WATCH_HOST.containsMatchIn(href) -> add(HubFile("Watch Online", listOf(href)))
+                            WATCH2_HOST.containsMatchIn(href) -> add(HubFile("Watch 2", listOf(href)))
+                            else -> add(HubFile("Season Pack", listOf(href)))
+                        }
+                    }
+                }
+                val art = Tmdb.resolve(
+                    tmdbId = play?.tmdbId,
+                    imdbId = imdbId ?: series?.imdbId ?: play?.imdbId,
+                    siteTitle = siteTitle,
+                    year = paSeason?.year?.take(4)?.toIntOrNull() ?: year,
+                    isMovie = false
+                )
+                return newMovieLoadResponse(displayTitle(siteTitle) + " (Season Pack)", url, TvType.Movie, files.toJson()) {
+                    this.posterUrl = upscalePoster(series?.poster ?: play?.poster) ?: sitePoster
+                    this.backgroundPosterUrl = upscalePoster(series?.backdrop ?: play?.landscape) ?: art.backdrop
+                    this.logoUrl = art.logo
+                    this.year = paSeason?.year?.take(4)?.toIntOrNull() ?: year
+                    this.plot = series?.overview?.takeIf { it.isNotBlank() }
+                        ?: play?.overview?.takeIf { it.isNotBlank() }
+                        ?: sitePlot
+                    this.score = score
+                }
+            }
+        }
+
         // TMDB episode metadata (title / description / air date / still) for
         // this exact season; the season number comes from the site title
         val tmdbSeason = Tmdb.seasonEpisodes(
@@ -475,7 +549,7 @@ class HDHub4uProvider : MainAPI() {
                 // TMDB / the watch player (both verified sources)
                 val siteEpTitle = rowList.firstOrNull { (t, _) ->
                     (EPISODE_TEXT.find(t)?.groupValues?.get(1)?.toIntOrNull() == ep) ||
-                        (E_ROW_TEXT.find(t)?.groupValues?.get(1)?.toIntOrNull() == ep)
+                        (eRowNumber(t) == ep)
                 }?.first?.let { rowText ->
                     val m = EPISODE_TEXT.find(rowText) ?: E_ROW_TEXT.find(rowText)
                     m?.let {

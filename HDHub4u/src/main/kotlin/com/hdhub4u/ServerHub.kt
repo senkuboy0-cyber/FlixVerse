@@ -689,3 +689,151 @@ open class FileBeeBase : FilepressBase() {
 }
 
 class FileBee : FileBeeBase()
+
+// ─────────────────────────────────────────────────────────────
+// TapeFamily  (advtpe.com / streamwire.net - streamtape clones)
+//
+// hdhub4u posts embed these as WATCH / PLAYER-2 buttons and iframes
+// (advtpe.com/v/<id>, advtpe.com/e/<id>, streamwire.net/<id>). The pages
+// hide the stream in the classic streamtape markup:
+//   <span id="botlink">/host/get_video?id=..&expires=..&ip=..&token=TOKENxyza</span>
+//   srclink = botlink + "&stream=1"
+// The /v/ page keys the same links from #norobotlink / #ideoooolink
+// (#captchalink carries a decoy token that answers 404 - never used).
+// The token is bound to the requesting ip and expires fast, so the page
+// and the get_video call must reuse one session.
+// ─────────────────────────────────────────────────────────────
+
+open class TapeFamily : ExtractorApi() {
+    override var name = "TapeFamily"
+    override var mainUrl = "advtpe.com"
+    override val requiresReferer = false
+
+    companion object {
+        /** one of the hidden link divs that carries the REAL token */
+        private val LINK_DIVS = listOf("botlink", "norobotlink", "ideoooolink", "ideoolink", "robotlink")
+        /** the decoy divs (captchalink answers 404) - tried last, never first */
+        private val DECOY_DIVS = listOf("captchalink")
+        private val GET_VIDEO = Regex("""get_video\?id=[^'"<]+""")
+    }
+
+    override suspend fun getUrl(
+        url: String,
+        referer: String?,
+        subtitleCallback: (com.lagradost.cloudstream3.SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        try {
+            val page = app.get(url, headers = HubResolver.ua)
+            val html = page.text
+            val fileName = page.document.title().orEmpty().ifBlank {
+                url.substringAfterLast('/').substringBefore('?')
+            }
+            val link = (LINK_DIVS + DECOY_DIVS).firstNotNullOfOrNull { id ->
+                Regex("""id=["']$id["'][^>]*>\s*([^<]+)<""").find(html)?.groupValues?.get(1)?.trim()
+            } ?: GET_VIDEO.find(html)?.value ?: return
+            val direct = "${getBaseUrl(page.url)}/" + link.removePrefix("/") + "&stream=1"
+            // the token is ip-bound and short-lived: use it right away,
+            // following redirects to the final media url
+            val final = runCatching {
+                app.get(direct, referer = page.url, allowRedirects = true).url
+            }.getOrNull() ?: return
+            if (final == direct || !final.startsWith("http")) return
+            // clones answer 404 pages for datacenter ips; only emit when a
+            // media url actually came back
+            if (final.contains("get_video")) return
+            HubCloud.emit(name, fileName, final, page.url, HashSet(), callback)
+        } catch (_: Exception) {
+            // nothing emitted
+        }
+    }
+}
+
+/** advtpe.com pages (WATCH / PLAYER-2 buttons and episode iframes). */
+class AdvTape : TapeFamily() {
+    override var name = "AdvTape"
+    override var mainUrl = "advtpe.com"
+}
+
+/** streamwire.net - the same player family, its own domain. */
+class StreamWire : TapeFamily() {
+    override var name = "StreamWire"
+    override var mainUrl = "streamwire.net"
+}
+
+// ─────────────────────────────────────────────────────────────
+// Linkrit / Linkscare  (linkrit.com/view/<code>, linkscare.net/view/<code>)
+//
+// "Direct" mirror buttons on ~12k posts. The view page is behind a JS
+// challenge: window.location.replace('/view/<code>?ch=1&js=<JWT>') which
+// only executes in a real browser, then the page carries the file. A
+// WebViewResolver runs the challenge and captures the resulting page or
+// redirect; when the outcome is another extractor host it is dispatched
+// there, otherwise any direct media url is emitted.
+// ─────────────────────────────────────────────────────────────
+
+open class LinkritBase : ExtractorApi() {
+    override var name = "Linkrit"
+    override var mainUrl = "linkrit.com"
+    override val requiresReferer = false
+
+    override suspend fun getUrl(
+        url: String,
+        referer: String?,
+        subtitleCallback: (com.lagradost.cloudstream3.SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        try {
+            // 1) run the JS challenge in a WebView and get the landing url
+            val landed = resolveThroughWebView(url, referer) ?: return
+            val finalUrl = landed.removePrefix("https://").removePrefix("http://")
+            // 2) a media url (mediafire-style direct file / .mkv / .mp4)
+            if (Regex("""\.(mkv|mp4|zip|m3u8)(\?|$)""").containsMatchIn(landed)) {
+                HubCloud.emit(name, url.substringAfterLast('/'), landed, null, HashSet(), callback)
+                return
+            }
+            // 3) otherwise the landing is a file page on another supported
+            //    host (hubdrive / hubcloud / filepress families) - dispatch it
+            runCatching {
+                loadExtractor(landed, url, subtitleCallback, callback)
+            }
+            if (finalUrl != landed) runCatching {
+                loadExtractor("https://$finalUrl", url, subtitleCallback, callback)
+            }
+        } catch (_: Exception) {
+            // nothing emitted
+        }
+    }
+
+    /** let a WebView pass the protection and capture the first media request */
+    private suspend fun resolveThroughWebView(pageUrl: String, referer: String?): String? {
+        return try {
+            val (fixed, extras) = WebViewResolver(
+                interceptUrl = MEDIA_EXT,
+                useOkhttp = false,
+                timeout = 45_000L
+            ).resolveUsingWebView(pageUrl, referer = referer)
+            (fixed?.url?.toString() ?: extras.firstOrNull()?.url?.toString())
+                ?.takeIf { it.startsWith("http") }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    companion object {
+        private val MEDIA_EXT = Regex(
+            """(?i)\.(mp4|mkv|avi|webm|mov|m3u8|ts)([?&]|$)"""
+        )
+    }
+}
+
+class Linkrit : LinkritBase() {
+    override var name = "Linkrit"
+    override var mainUrl = "linkrit.com"
+}
+
+/** linkscare.net runs the same JS-gated view platform. */
+class Linkscare : LinkritBase() {
+    override var name = "Linkscare"
+    override var mainUrl = "linkscare.net"
+}
