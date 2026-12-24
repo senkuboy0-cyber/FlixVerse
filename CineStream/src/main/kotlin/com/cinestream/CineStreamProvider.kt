@@ -10,6 +10,14 @@ import com.lagradost.cloudstream3.utils.*
 import com.lagradost.cloudstream3.utils.AppUtils.parseJson
 import com.lagradost.cloudstream3.utils.AppUtils.toJson
 
+/** One playable target: a movie, or one specific episode of a series. */
+data class CinePayload(
+    val type: String,          // "movie" | "tv"
+    val tmdbId: Int,
+    val season: Int? = null,   // tv only
+    val episode: Int? = null   // tv only
+)
+
 /**
  * cinestreams.net provider.
  *
@@ -94,15 +102,20 @@ class CineStreamProvider : MainAPI() {
         val year = (releaseDate ?: firstAirDate)?.take(4)?.toIntOrNull()
         val poster = posterPath?.let { "$TMDB_IMG/w500$it" }
         val url = "$mainUrl/${if (isTv) "tv" else "movie"}/$id"
+        // TMDB list endpoints only offer a rating (vote_average); they carry no
+        // HD/4K/CAM style quality flag, so no quality badge can be set here.
+        val score = voteAverage?.let { Score.from10(String.format(java.util.Locale.US, "%.1f", it)) }
         return if (isTv) {
             newTvSeriesSearchResponse(title, url, TvType.TvSeries) {
                 this.posterUrl = poster
                 this.year = year
+                this.score = score
             }
         } else {
             newMovieSearchResponse(title, url, TvType.Movie) {
                 this.posterUrl = poster
                 this.year = year
+                this.score = score
             }
         }
     }
@@ -196,7 +209,7 @@ class CineStreamProvider : MainAPI() {
         val embed = VidriftResolver.fetchEmbed(type, tmdbId, season, episode) ?: return false
 
         val seenSubs = java.util.Collections.synchronizedSet(HashSet<String>())
-        fun pushSub(label: String?, url: String?) {
+        suspend fun pushSub(label: String?, url: String?) {
             if (url.isNullOrBlank() || !url.startsWith("http")) return
             if (!seenSubs.add(url)) return
             subtitleCallback(
@@ -205,7 +218,7 @@ class CineStreamProvider : MainAPI() {
         }
 
         val seenUrls = java.util.Collections.synchronizedSet(HashSet<String>())
-        fun push(server: String, label: String, url: String?, qualityName: String? = null) {
+        suspend fun push(server: String, label: String, url: String?, qualityName: String? = null) {
             if (url.isNullOrBlank() || !url.startsWith("http")) return
             if (!seenUrls.add(url)) return
             callback(
@@ -264,7 +277,8 @@ data class TmdbItem(
     @JsonProperty("media_type") val mediaType: String? = null,
     @JsonProperty("poster_path") val posterPath: String? = null,
     @JsonProperty("release_date") val releaseDate: String? = null,
-    @JsonProperty("first_air_date") val firstAirDate: String? = null
+    @JsonProperty("first_air_date") val firstAirDate: String? = null,
+    @JsonProperty("vote_average") val voteAverage: Double? = null
 )
 
 data class TmdbImages(
@@ -282,6 +296,7 @@ data class TmdbMovieDetails(
     val title: String? = null,
     val overview: String? = null,
     @JsonProperty("poster_path") val posterPath: String? = null,
+    @JsonProperty("backdrop_path") val backdropPath: String? = null,
     @JsonProperty("release_date") val releaseDate: String? = null,
     @JsonProperty("vote_average") val voteAverage: Double? = null,
     val runtime: Int? = null,
@@ -294,6 +309,7 @@ data class TmdbTvDetails(
     val name: String? = null,
     val overview: String? = null,
     @JsonProperty("poster_path") val posterPath: String? = null,
+    @JsonProperty("backdrop_path") val backdropPath: String? = null,
     @JsonProperty("first_air_date") val firstAirDate: String? = null,
     @JsonProperty("vote_average") val voteAverage: Double? = null,
     @JsonProperty("number_of_seasons") val numberOfSeasons: Int? = null,
@@ -335,8 +351,8 @@ private fun TmdbImages?.pickArt(fallbackBackdropPath: String?): TmdbArt {
             ?.filePath?.let { "$TMDB_ORIGINAL$it" }
     }
 
-    val backdrop = pick(backdrops, listOf(null, "en", "hi", "bn"))
+    val backdrop = pick(this?.backdrops, listOf(null, "en", "hi", "bn"))
         ?: fallbackBackdropPath?.let { "$TMDB_ORIGINAL$it" }
-    val logo = pick(logos, listOf("en", null, "hi", "bn"))
+    val logo = pick(this?.logos, listOf("en", null, "hi", "bn"))
     return TmdbArt(backdrop, logo)
 }
