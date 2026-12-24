@@ -246,13 +246,18 @@ class CineStreamProvider : MainAPI() {
                 if (res != null) {
                     res.subtitles.forEach { pushSub(it.label ?: it.lang ?: it.code, VidriftResolver.absolutize(it.url)) }
                     val qualityName = res.maxRes?.let { "${it}p" }
-                    res.streams.forEach { s ->
-                        val url = VidriftResolver.streamUrl(s) ?: return@forEach
+                    res.streams.forEachIndexed { i, s ->
+                        val url = VidriftResolver.streamUrl(s) ?: return@forEachIndexed
                         val server = VidriftResolver.serverName(res.source ?: provider, s.provider)
                         // "Orion · Hindi" style stream names keep only the language part
                         val language = s.name?.trim()?.takeIf { it.isNotEmpty() }
                             ?.replace(Regex("^[^·]+·\\s*"), "")
-                        val label = if (!language.isNullOrBlank()) "$server $language" else server
+                        val label = when {
+                            !language.isNullOrBlank() -> "$server $language"
+                            // several unnamed variants of one server stay distinguishable
+                            res.streams.size > 1 -> "$server ${i + 1}"
+                            else -> server
+                        }
                         push(server, label, url, qualityName)
                     }
                 }
