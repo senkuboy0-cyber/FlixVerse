@@ -299,14 +299,14 @@
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/ZXCStream.cs3",
         "status": 1,
-        "version": 1,
+        "version": 2,
         "name": "ZXCStream",
         "internalName": "ZXCStream",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "ZXCStream movies and series (TMDB catalog, 6 backup servers)",
-        "fileSize": 78180,
+        "fileSize": 85176,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
         "language": "hi",
         "tvTypes": [
@@ -315,6 +315,6 @@
         ],
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/ZXCStream/icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-fe59016bd69985752033e28cd27f7c498c98d2a53efa1f22febbd7b098e213c0"
+        "fileHash": "sha256-51bb9a11a3ec704540d0d97f761bfdf035b36520d3880d798003135789565d98"
     }
 ]
