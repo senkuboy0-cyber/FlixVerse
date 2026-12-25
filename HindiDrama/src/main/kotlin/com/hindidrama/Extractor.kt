@@ -5,6 +5,7 @@ import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.USER_AGENT
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.network.CloudflareKiller
+import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.ExtractorApi
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
@@ -28,21 +29,24 @@ import javax.crypto.spec.SecretKeySpec
  * episodes) or /embed/movie_srv?search=<slug> (movies). That page holds a
  * `var sources = {"1": "https://...", ...}` map; the matching server buttons
  * carry the display names (Byse, Abyss, Lulu, Vidara, VidHD, VidHD2, Earn,
- * Upbolt, Vidmoly, StreamTape). Every host is handled by its own extractor:
+ * Upbolt, Moly, Stream). The server set is parsed fresh at runtime, so any
+ * host the site adds later still flows through HindiDramaExtractors.route()
+ * (custom extractor first, CloudStream built-ins after). Every host found
+ * across a full crawl of all 455 movie/series pages is handled here:
  *
- *  - player.abyssplayer.com / absplayer.xyz  -> Abyss (const datas + enc-dec.app)
- *  - lulustream.com (redirects to live mirror)-> LuluStream (StreamHG JWPlayer unpack)
- *  - morencius.com                           -> Earnvids   (StreamHG JWPlayer unpack)
- *  - vidara.to                               -> Vidara (POST /api/stream)
- *  - vidmoly.biz / vidmoly.*                 -> Vidmoly (jwplayer file)
- *  - streamtape.com                          -> StreamTape (robotlink substring chain)
- *  - upbolt.to                               -> Upbolt (POST /dl op=embed)
- *  - bysebuho.com                            -> Byse (PoW captcha + AES-GCM playback)
- *  - vidly.pro                               -> Vidly (RSC token + encrypted /api/sources)
- *  - embed.vidrift.net                       -> Vidrift (bigbang + provider cascade)
+ *  - player.abyssplayer.com (absplayer.xyz is domain-locked and stays empty)
+ *  - lulustream.com (redirects to live mirror)  -> StreamHG JWPlayer unpack
+ *  - morencius.com ("Earn")                     -> StreamHG JWPlayer unpack
+ *  - vidara.to                                  -> POST /api/stream
+ *  - vidmoly.biz / vidmoly.org                  -> jwplayer file
+ *  - streamtape.com                             -> robotlink substring chain
+ *  - upbolt.to                                  -> POST /dl op=embed
+ *  - bysebuho.com                               -> see Byse below
+ *  - vidly.pro (VidHD)                           -> see Vidly below
+ *  - embed.vidrift.net (VidHD2)                 -> see Vidrift below
  *
- * Everything below was verified against the live pages on 2026-12; each block
- * notes the exact page it was derived from.
+ * Everything below was verified against the live pages; each block notes the
+ * exact page it was derived from.
  */
 
 private const val DESKTOP_UA =
@@ -888,20 +892,28 @@ class Upbolt : ExtractorApi() {
 // ─────────────────────────────────────────────────────────────
 // Byse: bysebuho.com/e/{code}
 //
-// The React/Vite embed player talks to its own API on the same origin:
-//   GET  /api/videos/{code}/embed/settings   -> player config (embed headers accepted)
-//   POST /api/videos/{code}/embed/captcha    -> {pow_nonce, pow_difficulty, pow_token}
-//   POST /api/videos/{code}/embed/captcha/verify {pow_token, solution} -> {token}
-//   GET  /api/videos/{code}/embed/playback   -> {playback{version,key_parts,iv,payload},
-//                                                sources, tracks}
-// The PoW solution is the smallest i with leadingZeroBits(hash(nonce+":"+i)) >=
-// difficulty; the custom hash is ported 1:1 from the site's pow bundle
-// (verified: a Python port of the algorithm round-trips through the real JS).
-// playback is AES-256-GCM: key = key_parts[v-1] + key_parts[31-v] (same scheme
-// the bysetayico.com API shipped).
-// NOTE: the captcha/playback endpoints are additionally behind a device
-// attestation that blocks datacenter clients; on those networks this extractor
-// simply emits nothing and the other servers still work.
+// Live flow (verified end to end, 2026-12-25, plain HTTP only - no WebView):
+//  1. GET  {origin}/api/videos/{code}/embed/details  (x-embed-* headers)
+//      -> { embed_frame_url: https://<frame-host>/<rotating-prefix>/{code} }
+//      The frame host is the ONLY origin that accepts POSTs; the main host
+//      WAF-rejects them, which is why the old direct flow was dead.
+//  2. POST {frame}/api/videos/access/challenge {} -> {challenge_id, nonce}
+//  3. POST {frame}/api/videos/access/attest {challenge_id, nonce, signature,
+//      public_key(ES256 JWK), client{...}, storage{}, attributes{entropy}}
+//      signature = base64url(P1363 r||s of SHA256withECDSA(nonce)).
+//      The full browser-like client object matters: a minimal one is rejected
+//      as "automated access blocked"; with it the call works over plain TLS.
+//      -> {token, viewer_id, device_id, confidence}
+//  4. POST {frame}/api/videos/{code}/embed/captcha {fingerprint} -> PoW
+//  5. Solve i: leadingZeroBits(hash(nonce + ":" + i)) >= difficulty.
+//      hash is the site's custom ChaCha-like mixer (pow bundle); the input
+//      bytes are latin-1 AND UNSIGNED - signed byte math breaks the search.
+//  6. POST .../captcha/verify {pow_token, solution, fingerprint} -> {token}
+//  7. POST .../embed/playback {fingerprint} + X-Captcha-Token
+//      -> {playback{version, key_parts[], iv, payload}}
+//  8. AES-256-GCM, key = b64d(key_parts[v-1]) + b64d(key_parts[31-v-1])
+//      (both indices 1-based on the pair [version, 31-version])
+//      -> {sources[], tracks[], poster_url}
 // ─────────────────────────────────────────────────────────────
 
 class Byse : ExtractorApi() {
@@ -909,7 +921,7 @@ class Byse : ExtractorApi() {
     override var mainUrl = "https://bysebuho.com"
     override val requiresReferer = true
 
-    /** the site's custom stream hash (ChaCha-like mixing), from pow-AYbW7JLN.js */
+    /** the site's custom stream hash (ChaCha-like mixing), from the pow bundle */
     private fun hash(bytes: ByteArray): IntArray {
         fun rotl(x: Int, n: Int): Int = (x shl n) or (x ushr (32 - n))
         fun ee(t: IntArray) {
@@ -924,7 +936,8 @@ class Byse : ExtractorApi() {
         }
         val t = intArrayOf(1779033703, 3144134277.toInt(), 1013904242, 2773480762.toInt())
         for (b in bytes) {
-            t[0] = t[0] + b.toInt()
+            // latin-1 byte value 0..255 - the JS feeds Uint8Array
+            t[0] = t[0] + (b.toInt() and 0xFF)
             t[0] = rotl(t[0], 7)
             ee(t)
         }
@@ -993,23 +1006,47 @@ class Byse : ExtractorApi() {
         return Base64.decode(t, Base64.DEFAULT)
     }
 
-    /** AES-256-GCM decrypt of the playback object (same as the bysetayico API). */
-    private fun decryptPlayback(playback: JSONObject): JSONObject {
-        val v = playback.optString("version").trim().toIntOrNull()
-            ?: throw IllegalArgumentException("bad version")
-        val keyPartsArr = playback.optJSONArray("key_parts")
-            ?: throw IllegalArgumentException("missing key_parts")
-        val keyParts = (0 until keyPartsArr.length()).map { keyPartsArr.optString(it) }
-        val i1 = v
-        val i2 = 31 - v
-        if (i1 < 1 || i2 < 1 || i1 > keyParts.size || i2 > keyParts.size) {
-            throw IllegalArgumentException("version out of range")
+    private fun b64Url(data: ByteArray): String =
+        Base64.encodeToString(data, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+
+    /** P-256 keypair + SHA256withECDSA(nonce) -> JWK + base64url(r||s). */
+    private fun attestSignature(nonce: String): Pair<JSONObject, String>? = runCatching {
+        val kpg = java.security.KeyPairGenerator.getInstance("EC")
+        kpg.initialize(java.security.spec.ECGenParameterSpec("secp256r1"))
+        val kp = kpg.generateKeyPair()
+        val sig = java.security.Signature.getInstance("SHA256withECDSA")
+        sig.initSign(kp.private)
+        sig.update(nonce.toByteArray(Charsets.UTF_8))
+        val der = sig.sign()
+
+        // DER SEQUENCE{ INTEGER r, INTEGER s } -> left-padded 32-byte r||s
+        var idx = 2 // skip SEQUENCE tag + length
+        fun readInteger(): java.math.BigInteger {
+            check(der[idx].toInt() == 0x02) { "bad DER" }
+            val len = der[idx + 1].toInt() and 0xFF
+            idx += 2
+            val v = java.math.BigInteger(1, der.copyOfRange(idx, idx + len))
+            idx += len
+            return v
         }
-        val key = b64UrlDecode(keyParts[i1 - 1]) + b64UrlDecode(keyParts[i2 - 1])
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, b64UrlDecode(playback.optString("iv"))))
-        return JSONObject(String(cipher.doFinal(b64UrlDecode(playback.optString("payload"))), Charsets.UTF_8))
-    }
+        fun to32(v: java.math.BigInteger): ByteArray {
+            val b = v.toByteArray().let { if (it.size > 32) it.copyOfRange(it.size - 32, it.size) else it }
+            return if (b.size == 32) b else ByteArray(32 - b.size) + b
+        }
+        val p1363 = to32(readInteger()) + to32(readInteger())
+
+        val pub = (kp.public as java.security.interfaces.ECPublicKey).w
+        fun coord(v: java.math.BigInteger) = b64Url(to32(v))
+        val jwk = JSONObject()
+            .put("kty", "EC")
+            .put("crv", "P-256")
+            .put("alg", "ES256")
+            .put("ext", true)
+            .put("key_ops", org.json.JSONArray().put("verify"))
+            .put("x", coord(pub.affineX))
+            .put("y", coord(pub.affineY))
+        jwk to b64Url(p1363)
+    }.getOrNull()
 
     private fun emitTracks(tracks: org.json.JSONArray?, subtitleCallback: (SubtitleFile) -> Unit) {
         if (tracks == null) return
@@ -1033,67 +1070,150 @@ class Byse : ExtractorApi() {
             ?: url.trimEnd('/').substringAfterLast('/').substringBefore('?')
         if (code.isBlank()) return
 
-        val headers = mapOf(
-            "User-Agent" to DESKTOP_UA,
-            "Accept" to "application/json",
-            "Origin" to base,
-            "Referer" to url,
-            "X-Embed-Origin" to "hindidrama.net"
+        // x-embed headers describe the parent page (hindidrama.net)
+        val embedHeaders = mapOf(
+            "x-embed-origin" to (urlOrigin(referer ?: "")?.substringAfter("//") ?: "hindidrama.net"),
+            "x-embed-referer" to (referer ?: "https://hindidrama.net/"),
+            "x-embed-parent" to url
         )
+        fun apiHeaders(extra: Map<String, String> = emptyMap()): Map<String, String> =
+            mapOf(
+                "User-Agent" to DESKTOP_UA,
+                "Accept" to "*/*",
+                "Accept-Language" to "en-US,en;q=0.9",
+                "Sec-Fetch-Dest" to "empty",
+                "Sec-Fetch-Mode" to "cors",
+                "Sec-Fetch-Site" to "same-origin"
+            ) + embedHeaders + extra
 
-        // 1. settings (also tells whether the player check is on)
-        val settings = runCatching {
-            val res = app.get("$base/api/videos/$code/embed/settings", headers = headers)
-            if (!res.isSuccessful) return
-            JSONObject(res.text)
+        // 1. details -> live frame host (POSTs are only accepted there)
+        val details = runCatching {
+            app.get("$base/api/videos/$code/embed/details", headers = apiHeaders(mapOf("Referer" to url))).text
         }.getOrNull() ?: return
+        val frame = Regex(""""embed_frame_url"\s*:\s*"(https://[^/]+)""").find(details)
+            ?.groupValues?.getOrNull(1) ?: base
 
-        // 2-4. player check (PoW) -> token
-        var captchaToken: String? = null
-        if (settings.optBoolean("captcha_required", true)) {
-            val challenge = runCatching {
-                val res = app.post("$base/api/videos/$code/embed/captcha", headers = headers,
-                    requestBody = "{}".toRequestBody("application/json".toMediaType()))
-                if (!res.isSuccessful) return
-                JSONObject(res.text)
-            }.getOrNull() ?: return
-
-            val nonce = challenge.optString("pow_nonce")
-            val difficulty = challenge.optInt("pow_difficulty", 0)
-            val powToken = challenge.optString("pow_token")
-            val expires = challenge.optLong("expires_in", 20)
-            val solution = solvePow(nonce, difficulty, System.currentTimeMillis() + (expires - 3).coerceIn(4, 20) * 1000L)
-                ?: return
-
-            captchaToken = runCatching {
-                val res = app.post(
-                    "$base/api/videos/$code/embed/captcha/verify",
-                    headers = headers + mapOf("Content-Type" to "application/json"),
-                    requestBody = JSONObject()
-                        .put("pow_token", powToken)
-                        .put("solution", solution)
-                        .toString()
-                        .toRequestBody("application/json".toMediaType())
+        // 2-3. attestation (challenge -> signed nonce -> fingerprint)
+        val fpJson = runCatching {
+            val challenge = JSONObject(
+                app.post(
+                    "$frame/api/videos/access/challenge",
+                    headers = apiHeaders(mapOf("Referer" to "$frame/", "Origin" to frame, "Content-Type" to "application/json")),
+                    requestBody = "{}".toRequestBody("application/json".toMediaType())
                 ).text
-                val obj = JSONObject(res)
-                if (obj.optString("status") == "ok") obj.optString("token").takeIf { it.isNotBlank() } else null
-            }.getOrNull() ?: return
+            )
+            val nonce = challenge.optString("nonce")
+            val (jwk, signature) = attestSignature(nonce) ?: return
+            val attest = JSONObject()
+                .put("viewer_id", "")
+                .put("device_id", "")
+                .put("challenge_id", challenge.optString("challenge_id"))
+                .put("nonce", nonce)
+                .put("signature", signature)
+                .put("public_key", jwk)
+                .put(
+                    "client",
+                    JSONObject()
+                        .put("user_agent", DESKTOP_UA)
+                        .put("languages", org.json.JSONArray(listOf("en-US", "en")))
+                        .put("timezone", "Asia/Colombo")
+                        .put("screen_width", 1920).put("screen_height", 1080).put("color_depth", 24)
+                        .put("pixel_ratio", 1.0)
+                        .put("hardware_concurrency", 8).put("device_memory", 8).put("touch_points", 0)
+                        .put("webgl_vendor", "Google Inc. (NVIDIA)")
+                        .put("webgl_renderer", "ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 Direct3D11 vs_5_0 ps_5_0, D3D11)")
+                        .put("pointer_type", "mouse")
+                        .put("extra", JSONObject().put("vendor", "Google Inc.").put("appVersion", DESKTOP_UA.removePrefix("Mozilla/")))
+                        .put("environment", JSONObject().put("platform", "Win32").put("cookie_enabled", true))
+                )
+                .put("storage", JSONObject())
+                .put("attributes", JSONObject().put("entropy", "medium"))
+            JSONObject(
+                app.post(
+                    "$frame/api/videos/access/attest",
+                    headers = apiHeaders(mapOf("Referer" to "$frame/", "Origin" to frame, "Content-Type" to "application/json")),
+                    requestBody = attest.toString().toRequestBody("application/json".toMediaType())
+                ).text
+            )
+        }.getOrNull()
+        val fingerprint = fpJson?.let {
+            JSONObject().put("token", it.optString("token"))
+                .put("viewer_id", it.optString("viewer_id"))
+                .put("device_id", it.optString("device_id"))
+                .put("confidence", it.optDouble("confidence", 0.5))
         }
 
-        // 5. playback
-        val playHeaders = if (captchaToken != null) headers + mapOf("X-Captcha-Token" to captchaToken) else headers
+        // 4. captcha challenge
+        val challenge = runCatching {
+            JSONObject(
+                app.post(
+                    "$frame/api/videos/$code/embed/captcha",
+                    headers = apiHeaders(mapOf("Referer" to "$frame/", "Origin" to frame, "Content-Type" to "application/json")),
+                    requestBody = (fingerprint?.let { JSONObject().put("fingerprint", it) } ?: JSONObject())
+                        .toString().toRequestBody("application/json".toMediaType())
+                ).text
+            )
+        }.getOrNull() ?: return
+
+        val nonce = challenge.optString("pow_nonce")
+        val difficulty = challenge.optInt("pow_difficulty", 0)
+        val powToken = challenge.optString("pow_token")
+        val expires = challenge.optLong("expires_in", 30)
+        val solution = solvePow(nonce, difficulty, System.currentTimeMillis() + expires.coerceIn(10, 25) * 1000L)
+            ?: return
+
+        // 5. verify -> captcha token
+        val verified = runCatching {
+            val body = JSONObject().put("pow_token", powToken).put("solution", solution)
+            fingerprint?.let { body.put("fingerprint", it) }
+            JSONObject(
+                app.post(
+                    "$frame/api/videos/$code/embed/captcha/verify",
+                    headers = apiHeaders(mapOf("Referer" to "$frame/", "Origin" to frame, "Content-Type" to "application/json")),
+                    requestBody = body.toString().toRequestBody("application/json".toMediaType())
+                ).text
+            )
+        }.getOrNull() ?: return
+        if (verified.optString("status") != "ok") return
+        val captchaToken = verified.optString("token")
+
+        // 6. playback (POST, fingerprint body, X-Captcha-Token)
         val playbackText = runCatching {
-            val res = app.get("$base/api/videos/$code/embed/playback", headers = playHeaders)
-            if (!res.isSuccessful) return
-            res.text
+            val body = JSONObject()
+            fingerprint?.let { body.put("fingerprint", it) }
+            app.post(
+                "$frame/api/videos/$code/embed/playback",
+                headers = apiHeaders(
+                    mapOf(
+                        "Referer" to "$frame/", "Origin" to frame, "Content-Type" to "application/json",
+                        "X-Captcha-Token" to captchaToken
+                    )
+                ),
+                requestBody = body.toString().toRequestBody("application/json".toMediaType())
+            ).text
         }.getOrNull() ?: return
 
         val root = runCatching { JSONObject(playbackText) }.getOrNull() ?: return
+        val playback = root.optJSONObject("playback") ?: return
+
+        // 7. decrypt: AES-256-GCM, key parts [version, 31-version] (1-based)
+        val decrypted = runCatching {
+            val v = playback.optInt("version", 1)
+            val parts = playback.optJSONArray("key_parts") ?: return
+            val i1 = v
+            val i2 = 31 - v
+            if (i1 < 1 || i2 < 1 || i1 > parts.length() || i2 > parts.length()) return
+            val key = b64UrlDecode(parts.optString(i1 - 1)) + b64UrlDecode(parts.optString(i2 - 1))
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(
+                Cipher.DECRYPT_MODE,
+                SecretKeySpec(key, "AES"),
+                GCMParameterSpec(128, b64UrlDecode(playback.optString("iv")))
+            )
+            JSONObject(String(cipher.doFinal(b64UrlDecode(playback.optString("payload"))), Charsets.UTF_8))
+        }.getOrNull() ?: return
+
         emitTracks(root.optJSONArray("tracks"), subtitleCallback)
-
-        val decrypted = runCatching { decryptPlayback(root.optJSONObject("playback") ?: return) }
-            .getOrNull() ?: return
-
         val sources = decrypted.optJSONArray("sources") ?: return
         for (i in 0 until sources.length()) {
             val src = sources.optJSONObject(i) ?: continue
@@ -1109,9 +1229,9 @@ class Byse : ExtractorApi() {
                     type = if (isHls) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
                 ) {
                     this.quality = getQualityFromName(label)
-                    this.referer = base
+                    this.referer = frame
                     this.headers = mapOf(
-                        "Referer" to "$base/",
+                        "Referer" to "$frame/",
                         "User-Agent" to DESKTOP_UA
                     )
                 }
@@ -1124,12 +1244,21 @@ class Byse : ExtractorApi() {
 // ─────────────────────────────────────────────────────────────
 // Vidrift: embed.vidrift.net/embed/tv/{id}/{s}/{e} or /embed/movie/{id}
 //
-// Verified on https://embed.vidrift.net/embed/tv/305551/1/1 (parent=hindidrama.net):
-//   the page holds var subtitleTracks = [...]; var embedMeta = {...};
-//   embedMeta.bigbangUrl is a direct HLS manifest, and every other provider
-//   comes from GET /api/source/{path}?token=..&provider=..&parent=hindidrama.net
-//   which answers {success, streams:[{name,url,proxyUrl,type}], maxRes}.
-//   The WAF only accepts the full browser header set on both the page and api.
+// Verified on https://embed.vidrift.net/embed/tv/305551/1/1:
+//  - the page itself loads over plain HTTP: it carries
+//    var subtitleTracks = [...]; var embedMeta = {...}; and a /p-*.js player.
+//  - embedMeta holds baked links (bigbangUrl/Fallback/Last, evionUrl,
+//    vexonUrl, selfhostUrl, orionStreams, warmManifests) - emitted directly.
+//  - the /api/source/{path}?token=..&provider=..&parent=.. endpoint answers
+//    {success, streams[{url|proxyUrl, type, name, provider}], subtitles[]} -
+//    but ONLY for browser TLS fingerprints (OkHttp gets a WAF 403), so the
+//    provider probing runs inside a WebView: the embed page is loaded, an
+//    injected script fetches every provider from the page's own origin and
+//    posts the result back through an intercepted redirect URL.
+//  - the provider list is DISCOVERED AT RUNTIME from the player script
+//    (var providers = [...] plus the seeded-server array), so servers added
+//    by the site later are probed automatically; a built-in fallback list is
+//    used only when the player script cannot be parsed.
 // ─────────────────────────────────────────────────────────────
 
 class Vidrift : ExtractorApi() {
@@ -1140,7 +1269,17 @@ class Vidrift : ExtractorApi() {
     companion object {
         private const val PARENT = "hindidrama.net"
 
-        /** Header shape the WAF in front of the page accepts. */
+        /** used only if the player script cannot be fetched or parsed */
+        private val FALLBACK_PROVIDERS = listOf(
+            "orion", "vela", "titan", "atlas", "lyra", "iarch",
+            "saturn", "mars", "vega", "quasar", "night", "turbo", "prime",
+            "cine", "comet", "star", "earth", "selfhost", "vexon", "evion"
+        )
+
+        /** the redirect marker the injected script posts its results to */
+        private const val RESULT_HOST = "csresult.local"
+
+        /** header shape the WAF in front of the page accepts */
         private val docHeaders = mapOf(
             "User-Agent" to DESKTOP_UA,
             "sec-ch-ua" to "\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"",
@@ -1154,20 +1293,59 @@ class Vidrift : ExtractorApi() {
             "Sec-Fetch-Site" to "cross-site",
             "Upgrade-Insecure-Requests" to "1"
         )
-
-        /** Header shape the WAF in front of the api endpoints accepts. */
-        private val xhrHeaders = mapOf(
-            "User-Agent" to DESKTOP_UA,
-            "sec-ch-ua" to "\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"",
-            "sec-ch-ua-mobile" to "?0",
-            "sec-ch-ua-platform" to "\"Windows\"",
-            "Accept" to "application/json, text/plain, */*",
-            "Accept-Language" to "en-US,en;q=0.9",
-            "Sec-Fetch-Dest" to "empty",
-            "Sec-Fetch-Mode" to "cors",
-            "Sec-Fetch-Site" to "same-origin"
-        )
     }
+
+    /** Provider names extracted from the live player script (cascade + seeded). */
+    private fun discoverProviders(playerJs: String): List<String> {
+        val found = LinkedHashSet<String>()
+        Regex("""var providers\s*=\s*\[([^\]]+)\]""").find(playerJs)?.groupValues?.get(1)
+            ?.let { Regex("""['"]([a-z0-9_-]+)['"]""").findAll(it).forEach { m -> found.add(m.groupValues[1]) } }
+        // the array of names an explicit ?provider= may seed (saturn, mars, ...)
+        Regex("""\[("((?:[a-z0-9_-]+)",\s*)*[a-z0-9_-]+")\]\.indexOf""").find(playerJs)
+            ?.let { Regex("""["']([a-z0-9_-]+)["']""").findAll(it.groupValues[1]).forEach { m -> found.add(m.groupValues[1]) } }
+        return if (found.isEmpty()) FALLBACK_PROVIDERS else found.toList()
+    }
+
+    /**
+     * The script runs inside the loaded embed page: it re-reads the token
+     * from the page HTML (no globals needed), fetches every provider from
+     * the page's own origin, then navigates to RESULT_HOST with the collected
+     * JSON in the query string - that navigation is what the WebView hands
+     * back to us.
+     */
+    private fun probeScript(providers: List<String>): String = """
+        (function(){
+          var html = document.documentElement.innerHTML;
+          var m = html.match(/"playbackToken":"([^"]+)"/);
+          var mp = html.match(/"parent":"([^"]+)"/);
+          var token = m ? m[1] : '';
+          var parent = mp ? mp[1] : '$PARENT';
+          var parts = location.pathname.split('/').filter(Boolean);
+          var path = parts[1] === 'tv'
+              ? '/api/source/tv/' + parts[2] + '/' + parts[3] + '/' + parts[4]
+              : '/api/source/movie/' + parts[2];
+          var providers = ${org.json.JSONArray(providers)};
+          var out = {streams: [], subs: []};
+          Promise.all(providers.map(function(p){
+            return fetch(path + '?token=' + encodeURIComponent(token)
+                + '&provider=' + encodeURIComponent(p)
+                + '&parent=' + encodeURIComponent(parent), {credentials: 'include'})
+              .then(function(r){ return r.ok ? r.json() : null; })
+              .catch(function(){ return null; })
+              .then(function(d){
+                if (d && d.success && Array.isArray(d.streams)) {
+                  d.streams.forEach(function(s){
+                    out.streams.push({provider: s.provider || p, name: s.name || '',
+                                      type: s.type || 'hls', url: s.url || '', proxyUrl: s.proxyUrl || ''});
+                  });
+                  if (Array.isArray(d.subtitles)) out.subs = out.subs.concat(d.subtitles);
+                }
+              });
+          })).then(function(){
+            window.location.href = 'https://$RESULT_HOST/?d=' + encodeURIComponent(JSON.stringify(out));
+          });
+        })();
+    """.trimIndent()
 
     override suspend fun getUrl(
         url: String,
@@ -1175,23 +1353,14 @@ class Vidrift : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        // /embed/tv/{id}/{season}/{episode} or /embed/movie/{id}
-        val path = url.removePrefix("$mainUrl/").substringAfter('/')
-        val type = path.substringBefore('/')
-        val subPath = when (type) {
-            "tv" -> path.substringBeforeLast('/').substringBeforeLast('/')
-            else -> path
-        }
+        // 1. page over plain HTTP (loads fine) -> subtitleTracks + embedMeta
+        val html = runCatching { app.get(url, headers = docHeaders).text }.getOrNull() ?: return
 
-        val page = runCatching { app.get(url, headers = docHeaders) }.getOrNull() ?: return
-        val html = page.text
-
-        val m = Regex(
-            "var\\s+subtitleTracks\\s*=\\s*(\\[.*?\\]);\\s*var\\s+embedMeta\\s*=\\s*(\\{.*?\\});\\s*</script>",
+        val subTracks = Regex(
+            "var\\s+subtitleTracks\\s*=\\s*(\\[.*?\\]);",
             RegexOption.DOT_MATCHES_ALL
-        ).find(html) ?: return
-
-        runCatching { org.json.JSONArray(m.groupValues[1]) }.getOrNull()?.let { arr ->
+        ).find(html)?.groupValues?.getOrNull(1)
+        runCatching { org.json.JSONArray(subTracks) }.getOrNull()?.let { arr ->
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
                 val subUrl = o.optString("url").takeIf { it.isNotBlank() } ?: continue
@@ -1201,62 +1370,105 @@ class Vidrift : ExtractorApi() {
             }
         }
 
-        val meta = runCatching { JSONObject(m.groupValues[2]) }.getOrNull() ?: return
+        val meta = runCatching {
+            JSONObject(Regex("var\\s+embedMeta\\s*=\\s*(\\{.*?\\});", RegexOption.DOT_MATCHES_ALL)
+                .find(html)?.groupValues?.getOrNull(1) ?: return)
+        }.getOrNull()
 
-        // BigBang needs no API call: a direct HLS manifest
-        meta.optString("bigbangUrl").takeIf { it.startsWith("http") }?.let {
+        suspend fun emitBaked(label: String, linkUrl: String?) {
+            if (linkUrl != null && linkUrl.startsWith("http")) {
+                callback(
+                    newExtractorLink(source = name, name = "Vidrift · $label", url = linkUrl, type = ExtractorLinkType.M3U8) {
+                        this.referer = "$mainUrl/"
+                        this.headers = mapOf("Referer" to "$mainUrl/")
+                    }
+                )
+            }
+        }
+
+        // 2. baked links the page already knows (no API needed)
+        meta?.let {
+            emitBaked("BigBang", it.optString("bigbangUrl"))
+            emitBaked("BigBang 2", it.optString("bigbangFallback"))
+            emitBaked("BigBang 3", it.optString("bigbangLast"))
+            emitBaked("Evion", it.optString("evionUrl"))
+            emitBaked("Vexon", it.optString("vexonUrl"))
+            emitBaked("Selfhost", it.optString("selfhostUrl"))
+            it.optJSONArray("bigbangSubtitles")?.let { subs ->
+                for (i in 0 until subs.length()) {
+                    val s = subs.optJSONObject(i) ?: continue
+                    val u = s.optString("url").takeIf { u -> u.startsWith("http") } ?: continue
+                    subtitleCallback(SubtitleFile(s.optString("label").ifBlank { "Subtitle" }, u))
+                }
+            }
+            // pre-warmed orion stream list
+            it.optJSONArray("orionStreams")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val s = arr.optJSONObject(i) ?: continue
+                    val u = s.optString("url").takeIf { u -> u.startsWith("http") } ?: continue
+                    callback(
+                        newExtractorLink(source = name, name = "Vidrift · Orion", url = u,
+                            type = if (s.optString("type") == "mp4") ExtractorLinkType.VIDEO else ExtractorLinkType.M3U8) {
+                            this.referer = "$mainUrl/"
+                            this.headers = mapOf("Referer" to "$mainUrl/")
+                        }
+                    )
+                }
+            }
+        }
+
+        // 3. probe every provider through the WebView
+        val providers = runCatching {
+            val playerPath = Regex("""<script[^>]*src="(/p-[a-z0-9]+\.js)"""").find(html)?.groupValues?.get(1)
+                ?: return@runCatching FALLBACK_PROVIDERS
+            val js = app.get("$mainUrl$playerPath", headers = docHeaders + mapOf("Referer" to "$mainUrl/")).text
+            discoverProviders(js)
+        }.getOrDefault(FALLBACK_PROVIDERS)
+
+        val intercepted = runCatching {
+            WebViewResolver(
+                interceptUrl = Regex(Regex.escape(RESULT_HOST)),
+                userAgent = null,
+                useOkhttp = false,
+                script = probeScript(providers),
+                timeout = 45_000L
+            ).resolveUsingWebView(url = url, referer = "https://$PARENT/").first
+        }.getOrNull()
+
+        val resultUrl = intercepted?.url?.toString()?.takeIf { it.contains(RESULT_HOST) } ?: return
+        val payload = Regex("[?&]d=([^&]+)").find(resultUrl)?.groupValues?.getOrNull(1) ?: return
+        val decoded = java.net.URLDecoder.decode(payload, "UTF-8")
+        val obj = runCatching { JSONObject(decoded) }.getOrNull() ?: return
+
+        val seen = HashSet<String>()
+        val streams = obj.optJSONArray("streams") ?: return
+        for (i in 0 until streams.length()) {
+            val s = streams.optJSONObject(i) ?: continue
+            val streamUrl = s.optString("url").ifBlank { s.optString("proxyUrl") }.takeIf { it.startsWith("http") } ?: continue
+            if (!seen.add(streamUrl)) continue
+            val prov = s.optString("provider").ifBlank { "Vidrift" }
+            val audio = s.optString("name").takeIf { it.isNotBlank() }
+            val label = "Vidrift · $prov" + (audio?.let { " ($it)" } ?: "")
+            val kind = s.optString("type")
             callback(
-                newExtractorLink(source = name, name = "Vidrift · BigBang", url = it, type = ExtractorLinkType.M3U8) {
+                newExtractorLink(
+                    source = name,
+                    name = label,
+                    url = streamUrl,
+                    type = if (kind == "mp4") ExtractorLinkType.VIDEO else ExtractorLinkType.M3U8
+                ) {
                     this.referer = "$mainUrl/"
                     this.headers = mapOf("Referer" to "$mainUrl/")
                 }
             )
         }
-
-        // provider cascade, same order the player builds
-        val token = meta.optString("playbackToken").takeIf { it.isNotBlank() } ?: return
-        val providers = mutableListOf("vela", "titan", "atlas", "lyra", "orion", "iarch")
-        meta.optString("provider").trim().lowercase()
-            .takeIf { it.isNotEmpty() && it.matches(Regex("[a-z0-9_-]+")) }
-            ?.let { hinted -> providers.remove(hinted); providers.add(0, hinted) }
-        val off = runCatching {
-            meta.optJSONArray("off")?.let { arr -> (0 until arr.length()).map { arr.optString(it) } }
-        }.getOrNull() ?: emptyList()
-        val active = providers.filter { it !in off }
-
-        for (provider in active) {
-            runCatching {
-                val api = "$mainUrl/api/source/$subPath" +
-                    "?token=${java.net.URLEncoder.encode(token, "UTF-8")}" +
-                    "&provider=$provider&parent=$PARENT"
-                val res = app.get(
-                    api,
-                    headers = xhrHeaders + mapOf(
-                        "Origin" to mainUrl,
-                        "Referer" to url
-                    )
-                )
-                val obj = JSONObject(res.text)
-                if (!obj.optBoolean("success", false)) return@runCatching
-                val streams = obj.optJSONArray("streams") ?: return@runCatching
-                for (i in 0 until streams.length()) {
-                    val s = streams.optJSONObject(i) ?: continue
-                    val streamUrl = s.optString("url").ifBlank { s.optString("proxyUrl") }
-                        .takeIf { it.isNotBlank() } ?: continue
-                    val full = if (streamUrl.startsWith("/")) "$mainUrl$streamUrl" else streamUrl
-                    val label = s.optString("name").ifBlank { provider.replaceFirstChar { it.uppercase() } }
-                    val kind = s.optString("type")
-                    callback(
-                        newExtractorLink(
-                            source = name,
-                            name = "Vidrift · $label",
-                            url = full,
-                            type = if (kind == "mp4") ExtractorLinkType.VIDEO else ExtractorLinkType.M3U8
-                        ) {
-                            this.referer = "$mainUrl/"
-                        }
-                    )
-                }
+        obj.optJSONArray("subs")?.let { subs ->
+            for (i in 0 until subs.length()) {
+                val s = subs.optJSONObject(i) ?: continue
+                val u = s.optString("url").takeIf { it.startsWith("http") } ?: continue
+                if (!seen.add("sub:$u")) continue
+                val label = s.optString("label").ifBlank { s.optString("lang").ifBlank { "Subtitle" } }
+                subtitleCallback(SubtitleFile(label, u))
             }
         }
     }
@@ -1265,14 +1477,22 @@ class Vidrift : ExtractorApi() {
 // ─────────────────────────────────────────────────────────────
 // Vidly: vidly.pro/tv/{tmdbId}/{season}/{episode} (also /movie/{id})
 //
-// Next.js player. The embed page's RSC payload carries the Player props
-// ({"media":{"kind":"tv","tmdbId":...},"token":"..."}). Playback data comes
-// from GET /api/sources?kind=..&provider={id}&t={token}&tmdb=..&s=..&e=..
-// whose body is "v1." + base64url(header(12) + XOR-ciphered JSON) - the
-// cipher (FNV-1a seeded keystream) was ported 1:1 from the site's chunk and
-// round-trip verified against the real JS. /api/* sits behind Cloudflare, so
-// the requests run through CloudflareKiller (WebView on device).
-// Subtitles: GET /api/subtitles?kind=..&tmdb=..&s=..&e=..
+// Live findings (2026-12-25):
+//  - the embed page is a Next.js app that AUTO-PLAYS (<video playsInline>).
+//  - the page body contains TWO "token" strings: the RSC player token
+//    (in the escaped form \"token\":\"xxx.yyy\" - two dot-separated segments)
+//    and the Cloudflare beacon token ("token":"<32 hex>"). Only the player
+//    token works for /api/sources - matching the beacon token was the old
+//    extractor's fatal bug.
+//  - /api/sources?kind=..&provider=&t={playerToken}&tmdb=..&s=..&e=.. sits
+//    behind a Cloudflare WAF that TLS-fingerprints clients, so the call is
+//    routed through CloudflareKiller, and if that still fails the whole embed
+//    page is loaded in a WebView and the auto-playing master.m3u8 (or mp4)
+//    is intercepted instead.
+//  - the /api/sources body is "v1." + base64url(header(12) + XOR-ciphered
+//    JSON); the cipher (FNV-1a seeded keystream) was ported 1:1 from the
+//    site's chunk and round-trip verified against the real JS.
+//  - Subtitles: GET /api/subtitles?kind=..&tmdb=..&s=..&e=.. (same WAF).
 // ─────────────────────────────────────────────────────────────
 
 class Vidly : ExtractorApi() {
@@ -1284,7 +1504,7 @@ class Vidly : ExtractorApi() {
         /** one shared killer so the clearance cookie is reused across calls */
         private val cf by lazy { CloudflareKiller() }
 
-        /** seed constant of the v1 payload cipher (vidly chunk 540) */
+        /** seed constant of the v1 payload cipher (vidly player chunk) */
         private const val CIPHER_KEY = "vY7#qL2!mZ9@wK4$"
     }
 
@@ -1332,6 +1552,26 @@ class Vidly : ExtractorApi() {
         return JSONObject(String(plain, Charsets.UTF_8))
     }
 
+    /**
+     * The player token lives in the RSC payload in escaped form
+     * ("token":"xxx.yyy") and consists of two dot-separated segments -
+     * unlike the Cloudflare beacon token (32 hex chars, plain form, and
+     * inside a data-cf-beacon attribute). Both forms are collected, the
+     * beacon token is filtered out.
+     */
+    private fun playerToken(html: String): String? {
+        val candidates = ArrayList<String>()
+        Regex("""[\\]"token[\\]?:[\\]?[\\]"([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)[\\]"""")
+            .findAll(html).forEach { candidates.add(it.groupValues[1]) }
+        Regex(""""token":"([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)"""")
+            .findAll(html).forEach { candidates.add(it.groupValues[1]) }
+        return candidates.firstOrNull { cand ->
+            cand.length >= 16 &&
+                cand.count { it == '.' } >= 1 &&
+                !cand.matches(Regex("[0-9a-f]{32}"))
+        }
+    }
+
     override suspend fun getUrl(
         url: String,
         referer: String?,
@@ -1345,16 +1585,6 @@ class Vidly : ExtractorApi() {
         val season = parts.getOrNull(2)?.toIntOrNull() ?: 1
         val episode = parts.getOrNull(3)?.toIntOrNull() ?: 1
 
-        val page = runCatching {
-            app.get(url, referer = referer ?: "https://hindidrama.net/")
-        }.getOrNull() ?: return
-        val html = page.text
-
-        // the RSC payload ships the token twice: once plain, once JS-escaped
-        val token = Regex(""""token":"([A-Za-z0-9._-]{16,})"""").find(html)?.groupValues?.get(1)
-            ?: Regex(""""token\\":\\"([A-Za-z0-9._-]{16,})\\"""").find(html)?.groupValues?.get(1)
-            ?: return
-
         val baseHeaders = mapOf(
             "User-Agent" to DESKTOP_UA,
             "Accept" to "*/*",
@@ -1364,22 +1594,52 @@ class Vidly : ExtractorApi() {
             "Sec-Fetch-Site" to "same-origin"
         )
 
-        fun apiUrl(provider: String): String =
+        fun apiUrl(provider: String, token: String): String =
             "$mainUrl/api/sources?kind=$kind&provider=$provider&t=$token&tmdb=$tmdb" +
                 (if (kind == "tv") "&s=$season&e=$episode" else "")
 
+        val directEmitted = runCatching { directApiChain(url, kind, tmdb, season, episode, baseHeaders, subtitleCallback, callback) }
+            .getOrDefault(false)
+
+        if (!directEmitted) {
+            webviewIntercept(url, subtitleCallback, callback)
+        }
+    }
+
+    /**
+     * Direct API chain (page token -> /api/sources -> every server), routed
+     * through CloudflareKiller for the WAF. Returns true when at least one
+     * link was emitted.
+     */
+    private suspend fun directApiChain(
+        url: String,
+        kind: String,
+        tmdb: String,
+        season: Int,
+        episode: Int,
+        baseHeaders: Map<String, String>,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val page = runCatching {
+            app.get(url, referer = "https://hindidrama.net/").text
+        }.getOrNull() ?: return false
+        val token = playerToken(page) ?: return false
+
         suspend fun fetchSources(provider: String): JSONObject? = runCatching {
-            val res = app.get(apiUrl(provider), headers = baseHeaders, interceptor = cf)
+            val api = "$mainUrl/api/sources?kind=$kind&provider=$provider&t=$token&tmdb=$tmdb" +
+                (if (kind == "tv") "&s=$season&e=$episode" else "")
+            val res = app.get(api, headers = baseHeaders, interceptor = cf)
             if (!res.isSuccessful) return@runCatching null
             val body = res.text
             if (!body.startsWith("v1.")) return@runCatching null
             decodePayload(body)
         }.getOrNull()
 
-        // 1. initial call (provider empty) -> servers list
-        val initial = fetchSources("") ?: return
+        // 1. initial call (no provider) -> auto-play streams + servers list
+        val initial = fetchSources("") ?: return false
 
-        // 2. subtitles
+        // 2. subtitles (same WAF, best effort)
         runCatching {
             val subUrl = "$mainUrl/api/subtitles?kind=$kind&tmdb=$tmdb" +
                 (if (kind == "tv") "&s=$season&e=$episode" else "")
@@ -1394,17 +1654,8 @@ class Vidly : ExtractorApi() {
             }
         }
 
-        // 3. walk the servers (the initial provider's streams + each listed server)
-        val servers = mutableListOf<Pair<String, String>>()
-        initial.optJSONArray("servers")?.let { arr ->
-            for (i in 0 until arr.length()) {
-                val s = arr.optJSONObject(i) ?: continue
-                val id = s.optString("id")
-                if (id.isNotBlank()) servers.add(id to s.optString("label").ifBlank { id })
-            }
-        }
-
         val seenUrls = HashSet<String>()
+        var emitted = false
         suspend fun emit(providerLabel: String, obj: JSONObject) {
             val streams = obj.optJSONArray("streams") ?: return
             for (i in 0 until streams.length()) {
@@ -1416,7 +1667,7 @@ class Vidly : ExtractorApi() {
                 callback(
                     newExtractorLink(
                         source = name,
-                        name = "Vidly ${if (providerLabel.isNotBlank()) "· $providerLabel" else ""}",
+                        name = "Vidly" + (if (providerLabel.isNotBlank()) " · $providerLabel" else ""),
                         url = u,
                         type = if (kind2 == "mp4") ExtractorLinkType.VIDEO else ExtractorLinkType.M3U8
                     ) {
@@ -1424,13 +1675,59 @@ class Vidly : ExtractorApi() {
                         this.referer = "$mainUrl/"
                     }
                 )
+                emitted = true
             }
         }
 
         emit("", initial)
-        for ((id, label) in servers) {
-            val obj = fetchSources(id) ?: continue
-            emit(label, obj)
+
+        // 3. every server the payload lists (new servers appear automatically)
+        initial.optJSONArray("servers")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val s = arr.optJSONObject(i) ?: continue
+                val id = s.optString("id")
+                if (id.isBlank()) continue
+                val obj = fetchSources(id) ?: continue
+                emit(s.optString("label").ifBlank { id }, obj)
+            }
+        }
+        return emitted
+    }
+
+    /**
+     * Fallback: load the auto-playing embed page in a WebView and intercept
+     * the master playlist (or mp4) the player requests. The stream needs the
+     * WebView's own User-Agent + Referer.
+     */
+    private suspend fun webviewIntercept(
+        url: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        runCatching {
+            val req = WebViewResolver(
+                interceptUrl = Regex("https?://.*\\.(?:m3u8|mp4)(?:\\?|#|$)"),
+                userAgent = null,
+                useOkhttp = false,
+                timeout = 45_000L
+            ).resolveUsingWebView(url = url, referer = "https://hindidrama.net/").first
+                ?: return@runCatching
+            val streamUrl = req.url.toString()
+            val isMp4 = streamUrl.substringBefore('?').endsWith(".mp4")
+            callback(
+                newExtractorLink(
+                    source = name,
+                    name = "Vidly",
+                    url = streamUrl,
+                    type = if (isMp4) ExtractorLinkType.VIDEO else ExtractorLinkType.M3U8
+                ) {
+                    this.referer = "$mainUrl/"
+                    this.headers = mapOf(
+                        "User-Agent" to (req.header("User-Agent") ?: DESKTOP_UA),
+                        "Referer" to (req.header("Referer")?.takeIf { it.isNotBlank() } ?: "$mainUrl/")
+                    )
+                }
+            )
         }
     }
 }
@@ -1453,7 +1750,9 @@ object HindiDramaExtractors {
 
     /**
      * Routes one iframe url from the /embed/ sources map to its extractor.
-     * Unknown hosts fall through to CloudStream's built-in extractors.
+     * The sources map is parsed at runtime, so hosts the site adds later
+     * simply land in the else branch and go through CloudStream's built-in
+     * extractor registry - no update needed for new servers.
      * Returns true when a custom extractor handled the url.
      */
     suspend fun route(
@@ -1477,7 +1776,7 @@ object HindiDramaExtractors {
                 u.contains("morencius") || u.contains("earnvids") ->
                     earn.getUrl(url, referer, subtitleCallback, callback).let { true }
 
-                u.contains("vidara.to") ->
+                u.contains("vidara.") ->
                     vidara.getUrl(url, referer, subtitleCallback, callback).let { true }
 
                 u.contains("vidmoly") ->

@@ -292,7 +292,7 @@ data class TmdbEpisodeMeta(val name: String?, val description: String?, val stil
 data class TmdbArtwork(val id: Int?, val backdrop: String?, val logo: String?)
 
 /**
- * TMDB rules (same as the other FlixVerse extensions):
+ * TMDB rules:
  *  - Search title only: Dubbed language tags, trailing "Season N", "Part N"
  *    and "N: Subtitle" suffixes are removed - the app keeps the site title.
  *  - Search name + year first (primary_release_year / first_air_date_year),
