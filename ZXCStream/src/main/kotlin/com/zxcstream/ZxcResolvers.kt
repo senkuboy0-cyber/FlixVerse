@@ -265,8 +265,9 @@ object ZxcResolvers {
                     val quality = if (resolution > 0) "${resolution}p" else null
                     val isMp4 = l.optString("type") == "mp4"
                     val abs = absolutize(url, base)
-                    // edge links (atlas/aquarius on main) are same-origin proxies
-                    linkCb(displayServer, "$server ${quality ?: ""}".trim(), abs, quality, isMp4, mapOf("User-Agent" to BROWSER_UA))
+                    // edge links (atlas/aquarius on main) are same-origin proxies;
+                    // the CDN urls are signed - they play without any referer
+                    linkCb(displayServer, server, abs, quality, isMp4, null)
                 }
             }
         }
@@ -345,7 +346,7 @@ object ZxcResolvers {
             val scripts = Regex("src=\"(/_next/[^\"]+\\.js)\"").findAll(html).map { it.groupValues[1] }.toList()
             val pattern = if (flavor == VidstuckFlavor.MAIN)
                 "/backend/servers/([a-z0-9]+)" else "/backend_/sources/([a-z0-9]+)"
-            for (src in scripts.take(60)) {
+            for (src in scripts.take(25)) {
                 runCatching {
                     val js = app.get(base + src, headers = mapOf("User-Agent" to BROWSER_UA)).text
                     Regex(pattern).findAll(js).forEach { m ->
@@ -378,8 +379,12 @@ object ZxcResolvers {
     // ==================== Backup II: vidbolt.st ====================
 
     /**
-     * GET https://vidbolt.st/api/resolve?type={movie|tv}&id={tmdbId}&hevc=0[&season=&episode=]
-     * -> {stream: {server, sources: [{url, kind, quality, language}], subtitles: [...]}}
+     * 1. GET https://vidbolt.st/{movie|tv}/{id} embed page; its inline script carries
+     *    window.__vbTok="<timestamp>.<random>" and window.__VB__.servers (7 servers).
+     * 2. GET /api/resolve?type=&id=&hevc=0[&season=&episode=] with the x-vb-token
+     *    header -> {stream: {server, sources: [{url, kind, quality, language}],
+     *    subtitles: [{label, url}]}}
+     * The CDN urls are signed - no referer needed to play them.
      */
     suspend fun resolveVidbolt(
         type: String,
@@ -390,14 +395,27 @@ object ZxcResolvers {
         linkCb: suspend (server: String, label: String, url: String?, quality: String?, isMp4: Boolean, headers: Map<String, String>?) -> Unit,
     ) {
         runCatching {
-            val url = "https://vidbolt.st/api/resolve?type=$type&id=$tmdbId&hevc=0" +
+            val embedPath = if (type == "tv") "/tv/$tmdbId/$season/$episode" else "/movie/$tmdbId"
+            val embedHtml = app.get(
+                "https://vidbolt.st$embedPath",
+                headers = mapOf(
+                    "User-Agent" to BROWSER_UA,
+                    "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Referer" to "https://zxcstream.com/",
+                )
+            ).text
+            val tok = Regex("window\\.__vbTok=\"([^\"]+)\"").find(embedHtml)?.groupValues?.get(1)
+                ?: return@runCatching
+
+            val apiUrl = "https://vidbolt.st/api/resolve?type=$type&id=$tmdbId&hevc=0" +
                 if (type == "tv") "&season=$season&episode=$episode" else ""
-            val headers = mapOf(
+            val apiHeaders = mapOf(
                 "User-Agent" to BROWSER_UA,
                 "Accept" to "application/json, text/plain, */*",
-                "Referer" to "https://vidbolt.st/",
+                "Referer" to "https://vidbolt.st$embedPath",
+                "x-vb-token" to tok,
             )
-            val resp = JSONObject(app.get(url, headers = headers).text)
+            val resp = JSONObject(app.get(apiUrl, headers = apiHeaders).text)
             val stream = resp.optJSONObject("stream") ?: return@runCatching
             val sources = stream.optJSONArray("sources") ?: JSONArray()
             for (i in 0 until sources.length()) {
@@ -406,11 +424,9 @@ object ZxcResolvers {
                 val quality = s.optString("quality").takeIf { it.isNotBlank() }
                 val language = s.optString("language").takeIf { it.isNotBlank() }
                 val kind = s.optString("kind")
-                val label = listOfNotNull(quality, language).joinToString(" ").ifBlank { "Video" }
                 linkCb(
-                    "Backup II", "Vidbolt $label", srcUrl, quality,
-                    kind == "mp4",
-                    mapOf("User-Agent" to BROWSER_UA)
+                    "Backup II", listOfNotNull(language).joinToString(" ").ifBlank { "Vidbolt" },
+                    srcUrl, quality, kind == "mp4", null
                 )
             }
             val subs = stream.optJSONArray("subtitles") ?: JSONArray()
@@ -424,10 +440,25 @@ object ZxcResolvers {
     // ==================== Backup V: player.cinezo.live ====================
 
     /**
-     * The cinezo embed page carries the direct HLS master url
-     * (media.punkflix.net/s/{hash}/index.m3u8?...) plus a subtitles fetch to
-     * proxy1.flikhub.net/subtitles/{type}/{tmdbId}.
+     * cinezo exposes six internal sources (ids from its own player bundle):
+     *  jennifer -> https://punkflix.net/{movie|tv}/{id}[/{s}/{e}].json
+     *              {stream: {original|hls, remux}, subtitles: [{language, url}]}
+     *  anne     -> https://q.vidgold.vip/pk/{movie|tv}/.../index.m3u8 (direct HLS)
+     *  scarlet  -> https://proxy.yenime.net/{movie|tv}?id=..&mode=json&sources=scarlet
+     *  zendaya  -> same yenime proxy with sources=zendaya&hevc=1
+     *  berlin   -> https://proxy1.flikhub.net/{movie|tv}?id=..&mode=json&sources=berlin&hevc=1
+     *  sadie    -> same flikhub proxy with sources=sadie&hevc=1
+     * media.punkflix.net streams REQUIRE Referer https://player.cinezo.live/.
      */
+    private val cinezoServers = listOf(
+        "jennifer" to "Jennifer 4K",
+        "anne" to "Anne",
+        "scarlet" to "Scarlet",
+        "zendaya" to "Zendaya",
+        "berlin" to "Berlin",
+        "sadie" to "Sadie (Hindi)",
+    )
+
     suspend fun resolveCinezo(
         type: String,
         tmdbId: Int,
@@ -436,43 +467,77 @@ object ZxcResolvers {
         subtitleCb: suspend (label: String?, url: String?, headers: Map<String, String>?) -> Unit,
         linkCb: suspend (server: String, label: String, url: String?, quality: String?, isMp4: Boolean, headers: Map<String, String>?) -> Unit,
     ) {
-        runCatching {
-            val headers = mapOf(
-                "User-Agent" to BROWSER_UA,
-                "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "Referer" to "https://zxcstream.com/",
-            )
-            val embedPath = if (type == "tv")
-                "/embed/tv/$tmdbId/$season/$episode" else "/embed/movie/$tmdbId"
-            val html = app.get("https://player.cinezo.live$embedPath", headers = headers).text
+        val mediaHeaders = mapOf(
+            "User-Agent" to BROWSER_UA,
+            "Referer" to "https://player.cinezo.live/",
+        )
+        val jsonHeaders = mediaHeaders + mapOf("Accept" to "application/json,*/*")
 
-            // direct master m3u8 baked into the page
-            Regex("https://[a-z0-9.-]+/s/[a-f0-9]{40}/index\\.m3u8[^\"'\\\\\\s]*")
-                .find(html)?.groupValues?.firstOrNull()?.let { master ->
-                    linkCb(
-                        "Backup V", "Cinezo", master, null, false,
-                        mapOf("User-Agent" to BROWSER_UA)
-                    )
-                }
-            // secondary host (q.vidgold.vip pk path)
-            Regex("https://q\\.vidgold\\.vip/pk/[^\"'\\\\\\s]+")
-                .find(html)?.groupValues?.firstOrNull()?.let { alt ->
-                    linkCb(
-                        "Backup V", "Cinezo Alt", alt, null, false,
-                        mapOf("User-Agent" to BROWSER_UA)
-                    )
-                }
-
-            // subtitles via flikhub (opensubs proxy) - same call the embed makes
+        cinezoServers.forEach { (id, label) ->
             runCatching {
-                val subs = app.get(
-                    "https://proxy1.flikhub.net/subtitles/$type/$tmdbId",
-                    headers = mapOf("User-Agent" to BROWSER_UA)
-                ).text
-                val arr = JSONArray(subs)
-                for (i in 0 until arr.length()) {
-                    val s = arr.optJSONObject(i) ?: continue
-                    subtitleCb(s.optString("label"), s.optString("file").takeIf { it.isNotBlank() }, null)
+                val url = when (id) {
+                    "jennifer" ->
+                        if (type == "tv") "https://punkflix.net/tv/$tmdbId/$season/$episode.json"
+                        else "https://punkflix.net/movie/$tmdbId.json"
+                    "anne" ->
+                        if (type == "tv") "https://q.vidgold.vip/pk/tv/$tmdbId/$season/$episode/index.m3u8"
+                        else "https://q.vidgold.vip/pk/movie/$tmdbId/index.m3u8"
+                    "scarlet" ->
+                        if (type == "tv") "https://proxy.yenime.net/tv?id=$tmdbId&season=$season&episode=$episode&mode=json&sources=scarlet"
+                        else "https://proxy.yenime.net/movie?id=$tmdbId&mode=json&sources=scarlet"
+                    "zendaya" ->
+                        if (type == "tv") "https://proxy.yenime.net/tv?id=$tmdbId&season=$season&episode=$episode&mode=json&sources=zendaya&hevc=1"
+                        else "https://proxy.yenime.net/movie?id=$tmdbId&mode=json&sources=zendaya&hevc=1"
+                    else -> {
+                        val base = "https://proxy1.flikhub.net"
+                        if (type == "tv") "$base/tv?id=$tmdbId&season=$season&episode=$episode&mode=json&sources=$id&hevc=1"
+                        else "$base/movie?id=$tmdbId&mode=json&sources=$id&hevc=1"
+                    }
+                }
+
+                if (id == "anne") {
+                    // direct HLS manifest - verify it is really an m3u8, then push
+                    val resp = app.get(url, headers = mediaHeaders)
+                    if (resp.text.startsWith("#EXTM3U")) {
+                        linkCb("Backup V", label, url, null, false, mediaHeaders)
+                    }
+                    return@runCatching
+                }
+
+                val body = app.get(url, headers = jsonHeaders).text
+                val json = runCatching { JSONObject(body) }.getOrNull() ?: return@runCatching
+
+                if (id == "jennifer") {
+                    // punkflix json: stream.original / stream.hls / stream.remux
+                    val stream = json.optJSONObject("stream") ?: return@runCatching
+                    listOf("original", "hls", "remux").forEach { k ->
+                        val u = stream.optString(k).takeIf { it.isNotBlank() && it != "null" }
+                        if (u != null) {
+                            linkCb("Backup V", if (k == "remux") "$label Remux" else label, u, null, false, mediaHeaders)
+                        }
+                    }
+                    val subs = json.optJSONArray("subtitles") ?: JSONArray()
+                    for (i in 0 until subs.length()) {
+                        val s = subs.optJSONObject(i) ?: continue
+                        val lang = s.optString("language").takeIf { it.isNotBlank() } ?: "Subtitles"
+                        subtitleCb(lang, s.optString("url").takeIf { it.isNotBlank() }, mediaHeaders)
+                    }
+                } else {
+                    // yenime / flikhub proxies: {source: {url}} or {sources: [...]}
+                    val direct = json.optJSONObject("source")?.optString("url")
+                        ?.takeIf { it.isNotBlank() }
+                    if (direct != null) {
+                        linkCb("Backup V", label, direct, null, false, mediaHeaders)
+                    }
+                    val sourcesArr = json.optJSONArray("sources")
+                    if (sourcesArr != null) {
+                        for (i in 0 until sourcesArr.length()) {
+                            val el = sourcesArr.optJSONObject(i) ?: continue
+                            val u = el.optString("url").takeIf { it.isNotBlank() } ?: continue
+                            val q = el.optString("quality").takeIf { it.isNotBlank() }
+                            linkCb("Backup V", label, u, q, el.optString("kind") == "mp4", mediaHeaders)
+                        }
+                    }
                 }
             }
         }
