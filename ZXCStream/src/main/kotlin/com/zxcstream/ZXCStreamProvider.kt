@@ -244,16 +244,16 @@ class ZXCStreamProvider : MainAPI() {
                 ZxcResolvers.resolveVidstuck(
                     "Main Server", "https://vidstuck.cc", ZxcResolvers.VidstuckFlavor.MAIN,
                     type, tmdbId, season, episode,
-                    { label, url, headers -> pushSub(label, url, headers) },
-                    { server, label, url, q, mp4, headers -> push(server, label, url, q, mp4, headers) }
+                    subtitleCb = { label, url, headers -> pushSub(label, url, headers) },
+                    linkCb = { server, label, url, q, mp4, headers -> push(server, label, url, q, mp4, headers) }
                 )
             },
             {
                 ZxcResolvers.resolveVidstuck(
                     "Backup I", "https://zxcstream.cc", ZxcResolvers.VidstuckFlavor.BACKUP1,
                     type, tmdbId, season, episode,
-                    { label, url, headers -> pushSub(label, url, headers) },
-                    { server, label, url, q, mp4, headers -> push(server, label, url, q, mp4, headers) }
+                    subtitleCb = { label, url, headers -> pushSub(label, url, headers) },
+                    linkCb = { server, label, url, q, mp4, headers -> push(server, label, url, q, mp4, headers) }
                 )
             },
             {
