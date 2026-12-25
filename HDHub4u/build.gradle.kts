@@ -1,9 +1,9 @@
 // use an integer for version numbers
-version = 13
+version = 14
 
 cloudstream {
     language = "hi"
-    description = "HDHub4u Movies and Series (all qualities, TMDB artwork, HubCloud/HubDrive/HubCdn/Gofile/Vidaraa servers)"
+    description = "HDHub4u Movies and Series (all qualities, TMDB artwork and description, HubCloud/HubDrive/HubCdn/Gofile/Vidaraa servers)"
     authors = listOf("senkuboy0-cyber")
 
     /**

@@ -333,7 +333,7 @@ class HDHub4uProvider : MainAPI() {
             this.backgroundPosterUrl = upscalePoster(play?.landscape) ?: art.backdrop
             this.logoUrl = art.logo
             this.year = play?.releaseDate?.take(4)?.toIntOrNull() ?: year
-            this.plot = play?.overview?.takeIf { it.isNotBlank() } ?: sitePlot
+            this.plot = art.overview ?: play?.overview?.takeIf { it.isNotBlank() } ?: sitePlot
             this.score = score
         }
     }
@@ -619,7 +619,8 @@ class HDHub4uProvider : MainAPI() {
                     this.backgroundPosterUrl = upscalePoster(series?.backdrop ?: play?.landscape) ?: art.backdrop
                     this.logoUrl = art.logo
                     this.year = paSeason?.year?.take(4)?.toIntOrNull() ?: year
-                    this.plot = series?.overview?.takeIf { it.isNotBlank() }
+                    this.plot = art.overview
+                        ?: series?.overview?.takeIf { it.isNotBlank() }
                         ?: play?.overview?.takeIf { it.isNotBlank() }
                         ?: sitePlot
                     this.score = score
@@ -712,7 +713,7 @@ class HDHub4uProvider : MainAPI() {
             this.backgroundPosterUrl = upscalePoster(series?.backdrop ?: play?.landscape) ?: art.backdrop
             this.logoUrl = art.logo
             this.year = tmdbSeason?.year ?: paSeason?.year?.take(4)?.toIntOrNull() ?: year
-            this.plot = series?.overview?.takeIf { it.isNotBlank() } ?: play?.overview?.takeIf { it.isNotBlank() } ?: sitePlot
+            this.plot = art.overview ?: series?.overview?.takeIf { it.isNotBlank() } ?: play?.overview?.takeIf { it.isNotBlank() } ?: sitePlot
             this.score = score
         }
     }
@@ -920,8 +921,19 @@ data class TmdbImageItem(
     @JsonProperty("iso_639_1") val iso6391: String? = null,
 )
 
-/** What TMDB adds to the details page: backdrop and logo. */
-data class TmdbArtwork(val id: Int?, val backdrop: String?, val logo: String?)
+/** What TMDB adds to the details page: backdrop, logo and description. */
+data class TmdbArtwork(
+    val id: Int?,
+    val backdrop: String?,
+    val logo: String?,
+    val overview: String?
+)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class TmdbDetailsResponse(
+    val overview: String? = null,
+    val images: TmdbImagesResponse? = null,
+)
 
 @JsonIgnoreProperties(ignoreUnknown = true)
 data class TmdbSeasonResponse(
@@ -969,6 +981,10 @@ data class TmdbSeasonData(
  *
  * Backdrop language order: no language -> en -> hi -> bn -> any. Logo:
  * en -> no language -> hi -> bn -> any. SVG logos are never used.
+ *
+ * The details call also carries the overview: it becomes the description of
+ * the details page, ahead of the watch platform's overview and the site
+ * storyline. Episode descriptions already come from the season metadata.
  */
 object Tmdb {
     private const val API = "https://api.themoviedb.org/3"
@@ -1036,11 +1052,21 @@ object Tmdb {
         val kind = if (isMovie) "movie" else "tv"
         return try {
             val id = resolveId(tmdbId, imdbId, siteTitle, year, isMovie)
-                ?: return TmdbArtwork(null, null, null)
-            val images = getJson<TmdbImagesResponse>("$API/$kind/$id/images?api_key=$KEY")
-            TmdbArtwork(id, pickImage(images.backdrops, nullsFirst = true), pickImage(images.logos, nullsFirst = false))
+                ?: return TmdbArtwork(null, null, null, null)
+            // details + images in one call: the overview becomes the page
+            // description, the appended images carry every language so the
+            // backdrop/logo priority below stays unchanged
+            val details =
+                getJson<TmdbDetailsResponse>("$API/$kind/$id?api_key=$KEY&append_to_response=images")
+            val images = details.images
+            TmdbArtwork(
+                id,
+                pickImage(images?.backdrops, nullsFirst = true),
+                pickImage(images?.logos, nullsFirst = false),
+                details.overview?.trim()?.takeIf { it.isNotBlank() }
+            )
         } catch (_: Exception) {
-            TmdbArtwork(null, null, null)
+            TmdbArtwork(null, null, null, null)
         }
     }
 
