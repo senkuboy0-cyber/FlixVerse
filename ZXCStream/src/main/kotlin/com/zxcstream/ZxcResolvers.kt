@@ -131,24 +131,27 @@ object ZxcResolvers {
 
     enum class VidstuckFlavor { MAIN, BACKUP1 }
 
-    /** Obfuscated request field names, decoded from the players' JS chunks. */
+    /** Obfuscated request field names, decoded from the players' JS chunks.
+     *  NOTE: vidstuck rotates these between deployments - re-decode from the
+     *  /_next chunk that calls /backend/happynewyear when 400 "Invalid request"
+     *  comes back (string-array obfuscator, AES link key stays stable). */
     private object Fields {
-        // vidstuck.cc (main) - live-captured + decoded
+        // vidstuck.cc (main) - live-captured + decoded (2026-12-25 rotation)
         val main = mapOf(
-            "id" to "a8f31c9e72d64b05f3a3b1",
-            "mediaType" to "2e484503e19d234a337b548c610",
-            "path" to "c8a35f7e2f3a3c6e73429d5310",
-            "ts" to "7c4e91b2d8f53603ae18f306",
-            "token" to "e2a76d4c91b3840dc523b8406",
-            "title" to "9f3b72d1c6e53029e43c6583f20",
-            "year" to "b6d28f41a947034926b310",
-            "date" to "a4d821e79f246c8154e720",
-            "season" to "3e8a51d3cf44e5f7293c410",
-            "episode" to "f1c74b92881f5a729b640d",
-            "imdbId" to "6d2f9153ea334d1f82e3745c10",
+            "id" to "a8f31c9e72d64b0523f3a3b1",
+            "mediaType" to "2e484503e19d234a332337b548c610",
+            "path" to "c8a35f7e2f3a3c6e73429223d5310",
+            "ts" to "7c4e91b2d8f53603ae3218f306",
+            "token" to "e2a76d4c91b3840d32c523b8406",
+            "title" to "9f3b72d1c6e5302923e43c6583f20",
+            "year" to "b6d28f41a9470349262b310",
+            "date" to "a4d821e79f246c8154e72230",
+            "season" to "3e8a51d3cf44e5f722393c410",
+            "episode" to "f1c74b92881f5a7293b640d",
+            "imdbId" to "6d2f9153ea334d1f8223e3745c10",
             "sig" to "fuck",
         )
-        // zxcstream.cc (backup 1) - live-captured + decoded (FIELD_MAP)
+        // zxcstream.cc (backup 1) - live-captured FIELD_MAP (unchanged this rotation)
         val backup1 = mapOf(
             "id" to "a8f31c9e72d64b05f341a3ecb310",
             "mediaType" to "2b7e4683433503e19d234a337b548c610",
@@ -157,7 +160,7 @@ object ZxcResolvers {
             "token" to "e2a76d4c91b343843506d9c523b8406",
             "title" to "9f3b72d1c6e8534032b9e43c6583f20",
             "year" to "b6d28f41a94c370e3c34a926b310",
-            "season" to "3e8a51d3cf44e5f7293c410",
+            "season" to "3e8a51d347cf94a643e5f7293c410",
             "episode" to "f1c74b3492a806831f5a729b640d",
             "imdbId" to "6d2f91ac534e7ba6334d1f82e3745c10",
             "date" to "a4d82f61eb7d93af246c8154e720",
@@ -167,11 +170,13 @@ object ZxcResolvers {
 
     /**
      * Internal servers known today; the embed page scan adds whatever new ones appear.
-     * Backup I (zxcstream.cc) only actually serves orion + atlas today (verified by
-     * probing every name); the rest 404 harmlessly.
+     * Main (vidstuck.cc) list decoded from its SERVERS module; Backup I (zxcstream.cc)
+     * serves its own set (decoded from its server-list chunk: resshin/orion/valstrax/
+     * berkas/alatreon). Unknown names still 404 harmlessly.
      */
-    private val knownServers = listOf(
-        "orion", "daedalus", "andromeda", "ursa", "atlas", "aquarius", "milkyway"
+    private val knownServers = mapOf(
+        VidstuckFlavor.MAIN to listOf("orion", "daedalus", "andromeda", "ursa", "atlas", "milkyway", "aquarius"),
+        VidstuckFlavor.BACKUP1 to listOf("resshin", "orion", "valstrax", "berkas", "alatreon"),
     )
 
     // Link-decrypt keys, decoded from each player's JS chunk.
@@ -255,10 +260,21 @@ object ZxcResolvers {
                         java.net.URLEncoder.encode(it.key, "UTF-8") + "=" +
                             java.net.URLEncoder.encode(it.value, "UTF-8")
                     }
-                val resp = JSONObject(app.get(listUrl, headers = headers).text)
-                if (!resp.optBoolean("success", false)) return@runCatching
+                // The backend fleet is load-balanced and a fresh token sometimes
+                // lands on a node that has not seen it yet -> "Invalid token".
+                // The site's player just refetches; retry the SAME token a few
+                // times before giving up (verified live: try 1-3 succeeds).
+                var resp: JSONObject? = null
+                for (attempt in 0 until 4) {
+                    val r = runCatching { JSONObject(app.get(listUrl, headers = headers).text) }.getOrNull()
+                    if (r != null && r.optBoolean("success", false)) { resp = r; break }
+                    if (r != null && r.optString("error") != "Invalid token") break
+                    if (attempt < 3) kotlinx.coroutines.delay(500L)
+                }
+                val res = resp ?: return@runCatching
+                if (!res.optBoolean("success", false)) return@runCatching
 
-                val links = resp.optJSONArray("links") ?: return@runCatching
+                val links = res.optJSONArray("links") ?: return@runCatching
                 for (i in 0 until links.length()) {
                     val l = links.optJSONObject(i) ?: continue
                     val enc = l.optString("link").takeIf { it.isNotBlank() } ?: continue
@@ -343,10 +359,12 @@ object ZxcResolvers {
         runCatching {
             val html = app.get(base + embedPath, headers = iframeHeaders("https://zxcstream.com/")).text
             // script src list -> fetch the player chunk and pull server ids out of
-            // the /backend/servers/<name> (or /backend_/sources/<name>) string table
+            // the server-list modules: {'server':'<name>'} literals are stable even
+            // when the /backend path strings are hidden behind the obfuscator
             val scripts = Regex("src=\"(/_next/[^\"]+\\.js)\"").findAll(html).map { it.groupValues[1] }.toList()
             val pattern = if (flavor == VidstuckFlavor.MAIN)
                 "/backend/servers/([a-z0-9]+)" else "/backend_/sources/([a-z0-9]+)"
+            val serverKey = Regex("['\"]server['\"]\\s*:\\s*['\"]([a-z0-9]+)['\"]")
             for (src in scripts.take(25)) {
                 runCatching {
                     val js = app.get(base + src, headers = mapOf("User-Agent" to BROWSER_UA)).text
@@ -354,11 +372,18 @@ object ZxcResolvers {
                         val name = m.groupValues[1]
                         if (name !in found) found.add(name)
                     }
+                    // obfuscated chunks hide the URL strings; the server-list module
+                    // still carries them as {server:'orion'} object literals
+                    serverKey.findAll(js).forEach { m ->
+                        val name = m.groupValues[1]
+                        if (name !in found) found.add(name)
+                    }
                 }
             }
         }
         // known list first so ordering stays stable; discovered unknowns appended
-        val ordered = knownServers.filter { it !in found || true }.toMutableList()
+        val base0 = knownServers[flavor] ?: emptyList()
+        val ordered = base0.toMutableList()
         found.forEach { if (it !in ordered) ordered.add(it) }
         return ordered
     }
@@ -504,6 +529,32 @@ object ZxcResolvers {
                     val resp = app.get(url, headers = mediaHeaders)
                     if (resp.text.startsWith("#EXTM3U")) {
                         linkCb("Backup V", label, url, null, false, mediaHeaders)
+                    }
+                    return@runCatching
+                }
+
+                // flikhub (berlin/sadie) switched to a Server-Sent-Events stream:
+                // GET {base}/movie?id=.. | /tv?id=..&season=..&episode=.. answers
+                // lines of JSON {type:"source", source:{source, url}} - one per
+                // internal source (verified in the player bundle). The old
+                // mode=json&sources=.. endpoints now 403.
+                if (id == "berlin" || id == "sadie") {
+                    val sseUrl = if (type == "tv")
+                        "https://proxy1.flikhub.net/tv?id=$tmdbId&season=$season&episode=$episode"
+                    else "https://proxy1.flikhub.net/movie?id=$tmdbId"
+                    runCatching {
+                        val stream = app.get(sseUrl, headers = jsonHeaders + mapOf("Accept" to "text/event-stream,*/*")).text
+                        Regex("\\{\"type\":\"source\"[^\\n]*\\}|\\{\"type\":\"source\",[^}]*\"source\":\\{[^}]*\\}\\}")
+                            .findAll(stream).forEach { m ->
+                                runCatching {
+                                    val ev = JSONObject(m.value).optJSONObject("source") ?: return@runCatching
+                                    val sid = ev.optString("source")
+                                    if (sid == id) {
+                                        val u = ev.optString("url").takeIf { it.isNotBlank() } ?: return@runCatching
+                                        linkCb("Backup V", label, u, null, false, mediaHeaders)
+                                    }
+                                }
+                            }
                     }
                     return@runCatching
                 }
