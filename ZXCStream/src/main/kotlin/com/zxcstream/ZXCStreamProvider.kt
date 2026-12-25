@@ -241,13 +241,14 @@ class ZXCStreamProvider : MainAPI() {
         // internal server lists, so brand-new internal servers keep working.
         val jobs: List<suspend () -> Unit> = listOf(
             {
-                // Main Server + Backup I share the vidstuck engine
                 ZxcResolvers.resolveVidstuck(
                     "Main Server", "https://vidstuck.cc", ZxcResolvers.VidstuckFlavor.MAIN,
                     type, tmdbId, season, episode,
                     { label, url, headers -> pushSub(label, url, headers) },
                     { server, label, url, q, mp4, headers -> push(server, label, url, q, mp4, headers) }
                 )
+            },
+            {
                 ZxcResolvers.resolveVidstuck(
                     "Backup I", "https://zxcstream.cc", ZxcResolvers.VidstuckFlavor.BACKUP1,
                     type, tmdbId, season, episode,
