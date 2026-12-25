@@ -10,12 +10,18 @@ import com.lagradost.cloudstream3.utils.*
 import com.lagradost.cloudstream3.utils.AppUtils.parseJson
 import com.lagradost.cloudstream3.utils.AppUtils.toJson
 
-/** One playable target: a movie, or one specific episode of a series. */
+/** One playable target: a movie, or one specific episode of a series.
+ *  title/year/date are REQUIRED by the vidstuck backend (2026-12-25+: empty
+ *  values make /backend/servers answer "missing params"), so they ride along
+ *  in the payload from the detail page. */
 data class ZxcPayload(
     val type: String,          // "movie" | "tv"
     val tmdbId: Int,
     val season: Int? = null,   // tv only
-    val episode: Int? = null   // tv only
+    val episode: Int? = null,  // tv only
+    val title: String = "",
+    val year: String = "",
+    val date: String = "",
 )
 
 /**
@@ -131,12 +137,18 @@ class ZXCStreamProvider : MainAPI() {
             val d = mapper.readValue<ZxcDetails>(
                 app.get("$API/details/movie/$movieId?image=1&recommendation=1&cast=1&language=en-US").text
             )
-            val title = d.title?.trim()?.takeIf { it.isNotEmpty() } ?: "Movie $movieId"
+            val movieTitle = d.title?.trim()?.takeIf { it.isNotEmpty() } ?: "Movie $movieId"
+            val movieDate = d.releaseDate?.take(10)?.takeIf { it.isNotEmpty() } ?: ""
             val art = d.pickArt()
             val recs = d.recommendations?.results.orEmpty()
                 .mapNotNull { it.toSearch() }
                 .filter { it.url != url }
-            return newMovieLoadResponse(title, url, TvType.Movie, ZxcPayload("movie", movieId).toJson()) {
+            return newMovieLoadResponse(movieTitle, url, TvType.Movie, ZxcPayload(
+                "movie", movieId,
+                title = movieTitle,
+                year = movieDate.take(4),
+                date = movieDate,
+            ).toJson()) {
                 this.posterUrl = d.posterPath?.let { "$TMDB_IMG/w500$it" }
                 this.backgroundPosterUrl = art.backdrop
                 this.logoUrl = art.logo
@@ -175,7 +187,13 @@ class ZXCStreamProvider : MainAPI() {
         }.flatten().flatMap { (season, seasonData) ->
             seasonData?.episodes.orEmpty().mapNotNull { e ->
                 val epNum = e.episodeNumber ?: return@mapNotNull null
-                newEpisode(ZxcPayload("tv", tvId, season, epNum).toJson()) {
+                val epDate = (e.airDate ?: d.firstAirDate)?.take(10)?.takeIf { it.isNotEmpty() } ?: ""
+                newEpisode(ZxcPayload(
+                    "tv", tvId, season, epNum,
+                    title = (e.name?.trim()?.takeIf { it.isNotEmpty() } ?: d.name ?: "Episode $epNum"),
+                    year = epDate.take(4),
+                    date = epDate,
+                ).toJson()) {
                     this.season = e.seasonNumber ?: season
                     this.episode = epNum
                     this.name = e.name?.trim()?.takeIf { it.isNotEmpty() }
@@ -244,6 +262,7 @@ class ZXCStreamProvider : MainAPI() {
                 ZxcResolvers.resolveVidstuck(
                     "Main Server", "https://vidstuck.cc", ZxcResolvers.VidstuckFlavor.MAIN,
                     type, tmdbId, season, episode,
+                    title = payload.title, year = payload.year, date = payload.date,
                     subtitleCb = { label, url, headers -> pushSub(label, url, headers) },
                     linkCb = { server, label, url, q, mp4, headers -> push(server, label, url, q, mp4, headers) }
                 )
@@ -252,6 +271,7 @@ class ZXCStreamProvider : MainAPI() {
                 ZxcResolvers.resolveVidstuck(
                     "Backup I", "https://zxcstream.cc", ZxcResolvers.VidstuckFlavor.BACKUP1,
                     type, tmdbId, season, episode,
+                    title = payload.title, year = payload.year, date = payload.date,
                     subtitleCb = { label, url, headers -> pushSub(label, url, headers) },
                     linkCb = { server, label, url, q, mp4, headers -> push(server, label, url, q, mp4, headers) }
                 )
@@ -348,6 +368,7 @@ class ZXCStreamProvider : MainAPI() {
         val name: String? = null,
         val overview: String? = null,
         @JsonProperty("still_path") val stillPath: String? = null,
+        @JsonProperty("air_date") val airDate: String? = null,
         @JsonProperty("season_number") val seasonNumber: Int? = null,
         @JsonProperty("episode_number") val episodeNumber: Int? = null
     )
