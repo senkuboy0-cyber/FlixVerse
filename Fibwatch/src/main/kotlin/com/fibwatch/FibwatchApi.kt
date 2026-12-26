@@ -14,22 +14,52 @@ import java.net.URLEncoder
  * Fibwatch is a multi-site network. Every site runs the same private API
  * (reverse engineered from the Fibwatch Android app, v2.0):
  *
- *   POST {domain}/api/v1.0/?type=app_feed       action=home|categories|search|list|video|...
+ *   POST {domain}/api/v1.0/?type=app_feed       action=home|categories|search|list|video...
  *   POST {domain}/api/v1.0/?type=app_switchers  video_id=... (no action param)
  *
  * All requests are form-urlencoded POSTs with the User-Agent "FibwatchApp/2.0"
  * and must carry the per-site server_key. Playback urls are direct MKV/MP4 files
- * on b-cdn.net hosts; the main fibwatch CDN requires "Referer: https://fibwatch.art/".
+ * on b-cdn.net hosts; the main fibwatch CDN requires a fibwatch Referer.
  *
- * Live tested 2026-12-26 against fibwatch.art and fibdrama.top.
+ * Every site answers on several mirror domains. Requests walk the mirror list
+ * until one responds, and the mirror that answered last is tried first, so a
+ * dead domain never breaks the extension. The network also publishes its live
+ * domain + server_key list on GET {domain}/app-admin/api/config.php - that
+ * config is re-pulled every 10 minutes and merged into the hardcoded fallbacks,
+ * so new mirrors and keys are picked up without an extension update.
  */
 
-/** One site of the Fibwatch network with its own domain and server_key. */
-data class FibSite(
+/**
+ * One site of the Fibwatch network. Mirrors are tried in order; the one that
+ * answered last stays first while it keeps working.
+ */
+class FibSite(
     val id: String,
-    val domain: String,
-    val serverKey: String,
-)
+    /** host fragment that identifies this site inside the live config */
+    val hostHint: String,
+    /** hardcoded mirrors; the live config can add more at runtime */
+    domains: List<String>,
+    /** hardcoded server_key; refreshed from the live config */
+    @Volatile var serverKey: String,
+) {
+    /** every known mirror of this site */
+    @Volatile
+    var domains: List<String> = domains.distinct()
+
+    /** the mirror that answered last, tried first while it keeps working */
+    @Volatile
+    var activeDomain: String? = null
+
+    /** active mirror first, then the remaining mirrors in their usual order. */
+    fun domainOrder(): List<String> {
+        val active = activeDomain
+        return if (active != null && domains.contains(active)) {
+            listOf(active) + domains.filter { it != active }
+        } else {
+            domains
+        }
+    }
+}
 
 @JsonIgnoreProperties(ignoreUnknown = true)
 data class FeedItem(
@@ -113,12 +143,59 @@ private data class SwitchersResponse(
     val data: SwitchersData? = null,
 )
 
+/** Live config.php payload: the network's current domains and server keys. */
+@JsonIgnoreProperties(ignoreUnknown = true)
+private data class AppConfigResponse(
+    val domains: AppConfigDomains? = null,
+    val sections: List<AppConfigSection>? = null,
+    @JsonProperty("site_keys") val siteKeys: List<AppConfigSiteKey>? = null,
+)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+private data class AppConfigDomains(
+    val primary: String? = null,
+    val backups: List<String>? = null,
+)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+private data class AppConfigSection(
+    val name: String? = null,
+    val mode: String? = null,
+    val url: String? = null,
+)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+private data class AppConfigSiteKey(
+    val url: String? = null,
+    val key: String? = null,
+)
+
 object FibwatchApi {
-    /** Main movie / series library. ".art" works from datacenter IPs; ".fit" / ".world" are backups. */
-    val FIBWATCH = FibSite("fibwatch", "https://fibwatch.art", "1312a113c58715637a94437389326a49")
+    /**
+     * Main movie / series library. ".art" answers from every network so it goes
+     * first; ".fit" / ".world" are mirrors and ".buzz" (the live primary) sits
+     * behind a Cloudflare challenge on some networks, so it is the last resort.
+     * The live config can append more mirrors at runtime.
+     */
+    val FIBWATCH = FibSite(
+        id = "fibwatch",
+        hostHint = "fibwatch",
+        domains = listOf(
+            "https://fibwatch.art",
+            "https://fibwatch.fit",
+            "https://fibwatch.world",
+            "https://fibwatch.buzz",
+        ),
+        serverKey = "1312a113c58715637a94437389326a49",
+    )
 
     /** The Drama site of the network (Korean / Chinese / Thai dramas with English subs). */
-    val FIBDRAMA = FibSite("fibdrama", "https://fibdrama.top", "6e7c1ada7819090554b42554d599080e")
+    val FIBDRAMA = FibSite(
+        id = "fibdrama",
+        hostHint = "fibdrama",
+        domains = listOf("https://fibdrama.top"),
+        serverKey = "6e7c1ada7819090554b42554d599080e",
+    )
 
     val SITES = listOf(FIBWATCH, FIBDRAMA)
 
@@ -128,8 +205,22 @@ object FibwatchApi {
     /** Playback UA the app uses for ExoPlayer requests. */
     const val PLAYER_UA = "Mozilla/5.0 (Linux; Android) FibwatchApp/1.0"
 
-    /** The main fibwatch CDN (zertgb.b-cdn.net) answers 403 without this referer; it is harmless elsewhere. */
-    const val PLAY_REFERER = "https://fibwatch.art/"
+    /**
+     * The main fibwatch CDN (zertgb.b-cdn.net) answers 403 without a fibwatch
+     * Referer; any mirror domain of the main site is accepted, other sites'
+     * domains are not. Harmless on the CDNs that need no Referer at all.
+     */
+    val PLAY_REFERER: String
+        get() = "${FIBWATCH.domainOrder().first()}/"
+
+    /** Live domain + key list of the whole network. */
+    private const val CONFIG_PATH = "/app-admin/api/config.php"
+
+    /** How long one fetched config stays fresh. */
+    private const val CONFIG_TTL_MS = 10 * 60 * 1000L
+
+    @Volatile
+    private var configFetchedAt = 0L
 
     private val mapper = jacksonObjectMapper().apply {
         configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
@@ -137,21 +228,90 @@ object FibwatchApi {
 
     fun siteById(id: String): FibSite = SITES.firstOrNull { it.id == id } ?: FIBWATCH
 
-    /** form-urlencoded POST; the server_key is appended to every call. */
+    /** "https://www.fibwatch.art/x" -> "fibwatch.art" (lowercase host only). */
+    private fun hostOf(url: String): String =
+        url.substringAfter("://", "").substringBefore('/').lowercase().removePrefix("www.")
+
+    /**
+     * Pulls the network's own config and merges new mirrors / server keys into
+     * the sites. Runs at most once per TTL window; on any failure the previous
+     * values stay untouched.
+     */
+    private suspend fun refreshConfig() {
+        val now = System.currentTimeMillis()
+        if (now - configFetchedAt < CONFIG_TTL_MS) return
+        configFetchedAt = now
+        runCatching {
+            for (domain in FIBWATCH.domainOrder()) {
+                val text = runCatching {
+                    app.get("$domain$CONFIG_PATH", headers = mapOf("User-Agent" to APP_UA)).text
+                }.getOrNull() ?: continue
+                val cfg = runCatching { mapper.readValue<AppConfigResponse>(text) }.getOrNull() ?: continue
+
+                // main site mirrors: keep the hardcoded order, append anything new
+                val live = listOfNotNull(cfg.domains?.primary?.takeIf { it.startsWith("http") }) +
+                    cfg.domains?.backups.orEmpty().filter { it.startsWith("http") }
+                if (live.isNotEmpty()) FIBWATCH.domains = (FIBWATCH.domains + live).distinct()
+
+                // fresh server keys and mirrors, matched by host
+                for (entry in cfg.siteKeys.orEmpty()) {
+                    val url = entry.url?.takeIf { it.startsWith("http") } ?: continue
+                    val key = entry.key?.takeIf { it.isNotBlank() } ?: continue
+                    val host = hostOf(url)
+                    when {
+                        host.contains(FIBDRAMA.hostHint) -> {
+                            FIBDRAMA.serverKey = key
+                            FIBDRAMA.domains = (FIBDRAMA.domains + url).distinct()
+                        }
+                        host.contains(FIBWATCH.hostHint) -> FIBWATCH.serverKey = key
+                    }
+                }
+                // native sections can announce api mirrors as well (tab/browser ones never are)
+                for (section in cfg.sections.orEmpty()) {
+                    if (section.mode != "native") continue
+                    val url = section.url?.takeIf { it.startsWith("http") } ?: continue
+                    val host = hostOf(url)
+                    when {
+                        host.contains(FIBDRAMA.hostHint) ->
+                            FIBDRAMA.domains = (FIBDRAMA.domains + url).distinct()
+                        host.contains(FIBWATCH.hostHint) ->
+                            FIBWATCH.domains = (FIBWATCH.domains + url).distinct()
+                    }
+                }
+                FIBWATCH.activeDomain = domain // this mirror just answered
+                break
+            }
+        }
+    }
+
+    /** form-urlencoded POST with mirror fallback; the server_key rides on every call. */
     private suspend fun postForm(site: FibSite, type: String, params: Map<String, String>): String {
+        refreshConfig()
         val body = (params + ("server_key" to site.serverKey))
             .map { (k, v) ->
                 "${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(v, "UTF-8")}"
             }
             .joinToString("&")
-        return app.post(
-            "${site.domain}/api/v1.0/?type=$type",
-            headers = mapOf(
-                "User-Agent" to APP_UA,
-                "Accept" to "*/*",
-            ),
-            requestBody = body.toRequestBody("application/x-www-form-urlencoded".toMediaType()),
-        ).text
+        val headers = mapOf(
+            "User-Agent" to APP_UA,
+            "Accept" to "*/*",
+        )
+        val mediaType = "application/x-www-form-urlencoded".toMediaType()
+        var lastError: Exception? = null
+        for (domain in site.domainOrder()) {
+            try {
+                val text = app.post(
+                    "$domain/api/v1.0/?type=$type",
+                    headers = headers,
+                    requestBody = body.toRequestBody(mediaType),
+                ).text
+                site.activeDomain = domain
+                return text
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        throw lastError ?: IllegalStateException("no mirror of ${site.id} answered")
     }
 
     /** action=list&kind=category - one category page of one site. */

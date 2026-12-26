@@ -1,24 +1,311 @@
 package com.fibwatch
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties
+import com.fasterxml.jackson.annotation.JsonProperty
+import com.fasterxml.jackson.databind.DeserializationFeature
+import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
+import com.fasterxml.jackson.module.kotlin.readValue
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.cloudstream3.utils.AppUtils.parseJson
 import com.lagradost.cloudstream3.utils.AppUtils.toJson
 import java.net.URLDecoder
 import java.net.URLEncoder
+import kotlin.math.abs
 
 /** Everything loadLinks needs: the site of the network + the video_id on it. */
 data class VideoRef(val site: String, val videoId: String)
 
+// ===================== TMDB models =====================
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+private data class TmdbSearchResponse(val results: List<TmdbSearchItem>? = null)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+private data class TmdbSearchItem(
+    val id: Int? = null,
+    val title: String? = null,
+    val name: String? = null,
+    @JsonProperty("original_title") val originalTitle: String? = null,
+    @JsonProperty("original_name") val originalName: String? = null,
+    @JsonProperty("release_date") val releaseDate: String? = null,
+    @JsonProperty("first_air_date") val firstAirDate: String? = null,
+)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+private data class TmdbImagesResponse(
+    val posters: List<TmdbImageItem>? = null,
+    val backdrops: List<TmdbImageItem>? = null,
+    val logos: List<TmdbImageItem>? = null,
+)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+private data class TmdbImageItem(
+    @JsonProperty("file_path") val filePath: String? = null,
+    @JsonProperty("iso_639_1") val iso6391: String? = null,
+)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+private data class TmdbDetails(val overview: String? = null)
+
+/** Everything TMDB adds to one Fibwatch item: poster, backdrop, logo, overview. */
+data class TmdbArtwork(
+    val id: Int? = null,
+    val poster: String? = null,
+    val backdrop: String? = null,
+    val logo: String? = null,
+    val overview: String? = null,
+)
+
 /**
- * Fibwatch (fibwatch.art) - movies, webseries and natok of the Bangla / Hindi library,
- * plus the network's Drama site (fibdrama.top). Content comes from the same private API
- * the official Android app uses (form POSTs + server_key); see FibwatchApi.
+ * TMDB helper.
+ *
+ * Api key policy: KEYS[0] serves the details page only; the remaining keys
+ * serve every list lookup, with each main page category pinned to one fixed
+ * key (CATEGORY_KEYS) and search / recommendations rotating round-robin.
+ *
+ * Titles: the site decorates names with audio / source noise, e.g.
+ * "King (2026) Hindi HQ HDTC" or "(HD) King (2026) Hindi HQ HDTC".
+ * displayTitle() cleans that for the app UI, cleanTitle() builds the TMDB
+ * query. The "(YYYY)" bracket is the anchor: everything after it is cut,
+ * bracket groups without a year ("(HD)", "[1080p]") are dropped and can never
+ * be mistaken for the anchor. Titles without a year are cut at the first
+ * episode marker or audio/source tag word instead.
+ *
+ * Search: (1) name + year (primary_release_year / first_air_date_year),
+ * (2) only when (1) is empty, name without the year. A result whose
+ * title / name / original_title / original_name is not exactly the cleaned
+ * name (case and spacing ignored) is discarded even when its year matches.
+ * Final pick among the name matches: exact year, then +/-1 year, then the
+ * only name match, otherwise nothing from TMDB.
+ *
+ * Artwork language priority - poster: en, hi, bn, any;
+ * backdrop: no language, en, hi, bn, any; logo: en, no language, hi, bn, any
+ * (svg logos are skipped). The details lookup also returns the TMDB overview.
+ */
+private object FibwatchTmdb {
+    private const val API = "https://api.themoviedb.org/3"
+    private const val IMG = "https://image.tmdb.org/t/p/original"
+
+    private val KEYS = listOf(
+        "1865f43a0549ca50d341dd9ab8b29f49",
+        "0cf86c54213b53cde3a962cefaa89d90",
+        "64b1eeffc3a44a2c809efd22c9f02e13",
+        "3b0fa3c43dea59ff255ee83f04849655",
+    )
+
+    /** Api key reserved for the details page lookups only. */
+    val DETAIL_KEY = KEYS.first()
+
+    /** Every key that is not the details key serves the list lookups. */
+    private val LIST_KEYS = KEYS.drop(1)
+
+    /**
+     * Each main page category is pinned to one fixed list key (two categories
+     * share a key). Unknown names fall back to the round-robin below.
+     */
+    private val CATEGORY_KEYS = mapOf(
+        "Bangli-Kolkata Movies" to LIST_KEYS[0],
+        "Bangla Dubbed" to LIST_KEYS[1],
+        "Webseries" to LIST_KEYS[2],
+        "Hindi Movies" to LIST_KEYS[0],
+        "Hindi-Dubbed Movies" to LIST_KEYS[1],
+        "Drama" to LIST_KEYS[2],
+    )
+
+    private val listKeyIndex = java.util.concurrent.atomic.AtomicInteger(0)
+
+    /** Round-robin over the list keys - search, recommendations and unknown categories. */
+    fun nextListKey(): String =
+        LIST_KEYS[Math.floorMod(listKeyIndex.getAndIncrement(), LIST_KEYS.size)]
+
+    /** The fixed list key of one main page category. */
+    fun keyForCategory(category: String): String = CATEGORY_KEYS[category] ?: nextListKey()
+
+    private val mapper = jacksonObjectMapper().apply {
+        configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
+    }
+
+    /** Episode / season marker inside a site title: "S02E07", "S21E21", "S01", "E11", "E01-05". */
+    private val EPISODE_MARK = Regex(
+        """\bS\d{1,2}\s?E\d{1,4}\b|\bE\d{1,3}(?:\s?-\s?\d{1,3})?\b|\bS\d{1,2}\b""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /** Audio / language / source tag words that end the useful part of a year-less title. */
+    private val TAG_WORD = Regex(
+        """\b(?:Bengali|Bangla|Hindi|Dual|Multi|Audio|English|Korean|Dubbed|Sub|Subs|ORG|Original|WEB-?DL|WEBRip|BluRay|HDTC|HDCam|CAM|HDRip|HDTV|Sobsomoy|Chorki|Hoichoi|BongoBD|Bongo|Deepto|Hotstar|JioHotstar|Netflix|Amazon|Prime|Zee5|SonyLiv|SonyLIV|Ullu|Ahoi|Atrangii)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /** The "(2026)" year bracket - the anchor every title cut runs on. */
+    private val YEAR_PAREN = Regex("""\((\d{4})\)""")
+
+    /** Any (...) or [...] group that does not hold the 4-digit year. */
+    private val NON_YEAR_GROUP = Regex("""\((?!\d{4}\))[^)]*\)|\[[^\]]*\]""")
+
+    /** Any bracket group at all. */
+    private val GROUP_RE = Regex("""\([^)]*\)|\[[^\]]*\]""")
+
+    private val WHITESPACE = Regex("""\s+""")
+
+    /** true when the title carries an episode / season marker -> a series item. */
+    fun looksLikeSeries(siteTitle: String): Boolean = EPISODE_MARK.containsMatchIn(siteTitle)
+
+    /** "(2026)" of a site title, or null. */
+    fun titleYear(siteTitle: String): Int? =
+        YEAR_PAREN.find(siteTitle)?.groupValues?.get(1)?.toIntOrNull()
+
+    /** collapse whitespace and drop dangling separators */
+    private fun squeeze(s: String): String =
+        s.replace(WHITESPACE, " ").trim().trim('-', ':').trim()
+
+    /**
+     * The title shown in the app. Everything after the "(YYYY)" bracket is cut;
+     * decoration groups without a year are dropped instead of being mistaken
+     * for the cut point:
+     *   "King (2026) Hindi HQ HDTC"            -> "King (2026)"
+     *   "(HD) King (2026) Hindi HQ HDTC"       -> "King (2026)"   ("(HD)" is not a year)
+     *   "Dark (2019) S02E07 Dual Audio WEB-DL" -> "Dark (2019)"
+     * Titles without a year are cut at the first episode marker / tag word.
+     */
+    fun displayTitle(siteTitle: String): String {
+        val yearMatch = YEAR_PAREN.find(siteTitle)
+        if (yearMatch != null) {
+            // keep everything up to and including the year bracket
+            val head = siteTitle.substring(0, yearMatch.range.last + 1)
+            val name = squeeze(head.replace(NON_YEAR_GROUP, " "))
+            // the name must carry text besides the year itself - "(2026) Name"
+            // has its year in front, so it takes the year-less path below
+            if (name.isNotBlank() && name.replace(YEAR_PAREN, "").trim().isNotBlank()) return name
+        }
+        // no usable year bracket: cut at the first episode marker / tag word
+        val cut = listOfNotNull(
+            EPISODE_MARK.find(siteTitle)?.range?.first,
+            TAG_WORD.find(siteTitle)?.range?.first,
+        ).minOrNull() ?: siteTitle.length
+        val name = squeeze(siteTitle.substring(0, cut).replace(GROUP_RE, " "))
+        return name.ifBlank { siteTitle.trim() }
+    }
+
+    /**
+     * The clean name + year used for the TMDB query only.
+     * "(HD) King (2026) Hindi HQ HDTC"                 -> ("King", 2026)
+     * "Dark (2019) S02E07 Dual Audio [Hindi-English] WEB-DL" -> ("Dark", 2019)
+     */
+    fun cleanTitle(siteTitle: String): Pair<String, Int?> {
+        val year = titleYear(siteTitle)
+        val name = squeeze(displayTitle(siteTitle).replace(YEAR_PAREN, " "))
+        if (name.isNotBlank()) return name to year
+        // nothing survived the cleaning -> query with the full title without any (...) / [...] groups
+        val fallback = squeeze(siteTitle.replace(GROUP_RE, " "))
+        return (fallback.ifBlank { siteTitle.trim() }) to year
+    }
+
+    private fun norm(s: String?): String? = s?.trim()?.replace(WHITESPACE, " ")?.lowercase()
+
+    private fun TmdbSearchItem.year(): Int? =
+        (releaseDate ?: firstAirDate)?.take(4)?.toIntOrNull()
+
+    /** exact name match (case and spacing ignored) against any of the result's names */
+    private fun TmdbSearchItem.sameName(cleanedName: String): Boolean {
+        val wanted = norm(cleanedName) ?: return false
+        return listOf(title, name, originalTitle, originalName).any { norm(it) == wanted }
+    }
+
+    /** language priority pick out of one image list; falls back to any entry. */
+    private fun pick(list: List<TmdbImageItem>?, order: List<String?>, skipSvg: Boolean = false): String? {
+        val items = list.orEmpty()
+            .filter { !it.filePath.isNullOrBlank() }
+            .filter { !skipSvg || !it.filePath!!.endsWith(".svg", ignoreCase = true) }
+        if (items.isEmpty()) return null
+        val chosen = order.firstNotNullOfOrNull { l -> items.firstOrNull { it.iso6391 == l } }
+        return (chosen ?: items.first()).filePath?.let { "$IMG$it" }
+    }
+
+    /**
+     * TMDB lookup for one site title. `key` picks the api key - the details
+     * page runs on its dedicated key, list lookups on their category keys.
+     * withOverview also pulls the TMDB description (details page only).
+     * Returns empty artwork when TMDB has no exact match.
+     */
+    suspend fun artwork(
+        siteTitle: String,
+        isSeries: Boolean,
+        key: String,
+        withOverview: Boolean = false,
+    ): TmdbArtwork {
+        return try {
+            val (name, year) = cleanTitle(siteTitle)
+            if (name.isBlank()) return TmdbArtwork()
+
+            val kind = if (isSeries) "tv" else "movie"
+            val query = URLEncoder.encode(name, "UTF-8")
+
+            suspend fun search(extra: String): List<TmdbSearchItem> =
+                runCatching {
+                    mapper.readValue<TmdbSearchResponse>(
+                        app.get("$API/search/$kind?api_key=$key&query=$query$extra").text
+                    )
+                }.getOrNull()?.results.orEmpty().filter { it.id != null && it.sameName(name) }
+
+            // step 1: name + year; step 2 (only when step 1 is empty): name only
+            val yearParam = if (kind == "movie") "primary_release_year" else "first_air_date_year"
+            var matches = if (year != null) search("&$yearParam=$year") else emptyList()
+            if (matches.isEmpty()) matches = search("")
+            if (matches.isEmpty()) return TmdbArtwork()
+
+            // final pick: exact year -> +/-1 year -> the only name match -> nothing
+            val match = if (year != null) {
+                matches.firstOrNull { it.year() == year }
+                    ?: matches.firstOrNull { m -> m.year()?.let { abs(it - year) <= 1 } == true }
+                    ?: matches.singleOrNull()
+            } else {
+                matches.singleOrNull()
+            } ?: return TmdbArtwork()
+
+            val images = runCatching {
+                mapper.readValue<TmdbImagesResponse>(
+                    app.get("$API/$kind/${match.id}/images?api_key=$key").text
+                )
+            }.getOrNull()
+
+            val overview = if (withOverview) {
+                runCatching {
+                    mapper.readValue<TmdbDetails>(
+                        app.get("$API/$kind/${match.id}?api_key=$key").text
+                    ).overview
+                }.getOrNull()?.takeIf { it.isNotBlank() }
+            } else null
+
+            if (images == null && overview == null) return TmdbArtwork(match.id)
+
+            TmdbArtwork(
+                match.id,
+                poster = pick(images?.posters, listOf("en", "hi", "bn", null)),
+                backdrop = pick(images?.backdrops, listOf(null, "en", "hi", "bn")),
+                logo = pick(images?.logos, listOf("en", null, "hi", "bn"), skipSvg = true),
+                overview = overview,
+            )
+        } catch (_: Exception) {
+            TmdbArtwork()
+        }
+    }
+}
+
+/**
+ * Fibwatch (fibwatch.art) - movies, webseries and natok of the Bangla / Hindi
+ * library, plus the network's Drama site (fibdrama.top). Content comes from
+ * the same private API the official Android app uses (form POSTs +
+ * server_key); every site answers on several mirrors, see FibwatchApi.
  *
  * Sections are the six requested categories; fibdrama powers the Drama section.
- * TMDB (4 rotating keys, see FibwatchTmdb) supplies the poster on the main page,
- * search and recommendations, and the poster / backdrop / logo on the detail page.
- * The app always shows the full site title - titles are only cleaned for TMDB lookups.
+ * Site titles carry audio / source noise - displayTitle() cleans them for the
+ * UI everywhere (main page, search, details, recommendations); the full site
+ * title still rides along in the detail url for the TMDB lookup.
+ * TMDB supplies the posters on the main page / search / recommendations and
+ * poster + backdrop + logo + description on the details page - anything TMDB
+ * does not deliver falls back to the site's own thumbnail / description.
  */
 class FibwatchProvider : MainAPI() {
     override var mainUrl = "https://fibwatch.art"
@@ -50,8 +337,11 @@ class FibwatchProvider : MainAPI() {
 
         val items = data?.items.orEmpty()
             .filter { !it.videoId.isNullOrBlank() && !it.title.isNullOrBlank() }
-        // TMDB poster per card; falls back to the site thumbnail
-        val art = items.amap { FibwatchTmdb.artwork(it.title!!, FibwatchTmdb.looksLikeSeries(it.title!!)) }
+        // this category always runs on its own TMDB key; poster falls back to the site thumbnail
+        val key = FibwatchTmdb.keyForCategory(request.name)
+        val art = items.amap {
+            FibwatchTmdb.artwork(it.title!!, FibwatchTmdb.looksLikeSeries(it.title!!), key)
+        }
         val list = items.mapIndexedNotNull { i, item -> item.toSearch(site, art.getOrNull(i)?.poster) }
 
         val hasMore = list.isNotEmpty() && (data?.pages ?: 0) > page
@@ -70,8 +360,11 @@ class FibwatchProvider : MainAPI() {
                 .filter { !it.videoId.isNullOrBlank() && !it.title.isNullOrBlank() }
                 .map { site to it }
         }
+        // search results span categories, so their lookups rotate over the list keys
         val art = items.amap { (_, item) ->
-            FibwatchTmdb.artwork(item.title!!, FibwatchTmdb.looksLikeSeries(item.title!!))
+            FibwatchTmdb.artwork(
+                item.title!!, FibwatchTmdb.looksLikeSeries(item.title!!), FibwatchTmdb.nextListKey(),
+            )
         }
         val list = items.mapIndexedNotNull { i, (site, item) ->
             item.toSearch(site, art.getOrNull(i)?.poster)
@@ -82,25 +375,28 @@ class FibwatchProvider : MainAPI() {
     }
 
     /**
-     * Detail url: "$mainUrl/watch/{siteId}/{videoId}?t={list title}".
-     * It starts with http so CloudStream's url fixing never touches it.
+     * Detail url: "$mainUrl/watch/{siteId}/{videoId}?t={full site title}".
+     * It starts with http so CloudStream's url fixing never touches it, and the
+     * original title rides along so the details page can run its own TMDB
+     * lookup on the uncut name.
      */
     private fun detailUrl(site: FibSite, videoId: String, title: String): String =
         "$mainUrl/watch/${site.id}/$videoId?t=" + URLEncoder.encode(title, "UTF-8")
 
     private fun FeedItem.toSearch(site: FibSite, tmdbPoster: String?): SearchResponse? {
         val videoId = videoId?.trim().orEmpty().ifBlank { return null }
-        val title = title?.trim().orEmpty().ifBlank { return null }
-        val url = detailUrl(site, videoId, title)
+        val fullTitle = title?.trim().orEmpty().ifBlank { return null }
+        val url = detailUrl(site, videoId, fullTitle)
         val poster = tmdbPoster ?: thumbnail?.takeIf { it.isNotBlank() }
-        val year = FibwatchTmdb.titleYear(title)
-        return if (FibwatchTmdb.looksLikeSeries(title)) {
-            newTvSeriesSearchResponse(title, url, seriesType(site)) {
+        val shownTitle = FibwatchTmdb.displayTitle(fullTitle)
+        val year = FibwatchTmdb.titleYear(fullTitle)
+        return if (FibwatchTmdb.looksLikeSeries(fullTitle)) {
+            newTvSeriesSearchResponse(shownTitle, url, seriesType(site)) {
                 this.posterUrl = poster
                 this.year = year
             }
         } else {
-            newMovieSearchResponse(title, url, TvType.Movie) {
+            newMovieSearchResponse(shownTitle, url, TvType.Movie) {
                 this.posterUrl = poster
                 this.year = year
             }
@@ -120,18 +416,22 @@ class FibwatchProvider : MainAPI() {
 
         val video = FibwatchApi.video(site, videoId) ?: error("Video not found")
 
-        // the app shows the full site title (list title preferred; the video endpoint
-        // only appends the quality). Titles are cleaned exclusively for TMDB lookups.
-        val title = listTitle.ifBlank {
+        // full site title for the TMDB lookup; the shown title is cleaned below
+        val fullTitle = listTitle.ifBlank {
             video.title?.trim().orEmpty().ifBlank { "Video $videoId" }
         }
-        val plot = video.description?.trim()?.takeIf { it.isNotBlank() && it != video.title }
+        val shownTitle = FibwatchTmdb.displayTitle(fullTitle)
+        val sitePlot = video.description?.trim()?.takeIf { it.isNotBlank() && it != video.title }
         val sitePoster = video.thumbnail?.takeIf { it.isNotBlank() }
 
-        // recommendations with their own TMDB posters
+        // recommendations rotate over the list keys and carry their own TMDB posters
         val related = video.related.orEmpty()
             .filter { !it.videoId.isNullOrBlank() && !it.title.isNullOrBlank() }
-        val relatedArt = related.amap { FibwatchTmdb.artwork(it.title!!, FibwatchTmdb.looksLikeSeries(it.title!!)) }
+        val relatedArt = related.amap {
+            FibwatchTmdb.artwork(
+                it.title!!, FibwatchTmdb.looksLikeSeries(it.title!!), FibwatchTmdb.nextListKey(),
+            )
+        }
         val recs = related.mapIndexedNotNull { i, item ->
             item.toSearch(site, relatedArt.getOrNull(i)?.poster)
         }.filter { it.url != url }
@@ -140,14 +440,19 @@ class FibwatchProvider : MainAPI() {
         val episodes = parseEpisodes(
             runCatching { FibwatchApi.switchers(site, videoId) }.getOrNull()?.episodes.orEmpty()
         )
-        val isSeries = episodes.isNotEmpty() || FibwatchTmdb.looksLikeSeries(title)
-        val art = FibwatchTmdb.artwork(title, isSeries)
+        val isSeries = episodes.isNotEmpty() || FibwatchTmdb.looksLikeSeries(fullTitle)
+
+        // details run on the dedicated key and also pull the TMDB description;
+        // anything TMDB does not deliver falls back to the site's own assets
+        val art = FibwatchTmdb.artwork(fullTitle, isSeries, FibwatchTmdb.DETAIL_KEY, withOverview = true)
         val poster = art.poster ?: sitePoster
-        val year = FibwatchTmdb.titleYear(title)
+        val background = art.backdrop ?: sitePoster
+        val plot = art.overview ?: sitePlot
+        val year = FibwatchTmdb.titleYear(fullTitle)
 
         if (episodes.isNotEmpty()) {
             return newTvSeriesLoadResponse(
-                title, url, seriesType(site),
+                shownTitle, url, seriesType(site),
                 episodes.map { ep ->
                     newEpisode(VideoRef(site.id, ep.videoId).toJson()) {
                         this.season = ep.season
@@ -157,7 +462,7 @@ class FibwatchProvider : MainAPI() {
                 },
             ) {
                 this.posterUrl = poster
-                this.backgroundPosterUrl = art.backdrop
+                this.backgroundPosterUrl = background
                 this.logoUrl = art.logo
                 this.year = year
                 this.plot = plot
@@ -165,9 +470,9 @@ class FibwatchProvider : MainAPI() {
             }
         }
 
-        return newMovieLoadResponse(title, url, TvType.Movie, VideoRef(site.id, videoId).toJson()) {
+        return newMovieLoadResponse(shownTitle, url, TvType.Movie, VideoRef(site.id, videoId).toJson()) {
             this.posterUrl = poster
-            this.backgroundPosterUrl = art.backdrop
+            this.backgroundPosterUrl = background
             this.logoUrl = art.logo
             this.year = year
             this.plot = plot
