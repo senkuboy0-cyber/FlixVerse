@@ -1125,7 +1125,21 @@ class Byse : ExtractorApi() {
                         .put("webgl_renderer", "ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 Direct3D11 vs_5_0 ps_5_0, D3D11)")
                         .put("pointer_type", "mouse")
                         .put("extra", JSONObject().put("vendor", "Google Inc.").put("appVersion", DESKTOP_UA.removePrefix("Mozilla/")))
-                        .put("environment", JSONObject().put("platform", "Win32").put("cookie_enabled", true))
+                        // real browser shape: {wd, gl, pt, pf, ow, oh, av, sc, wk}
+                        // (verified from the live pow bundle's Ar() builder)
+                        .put(
+                            "environment",
+                            JSONObject()
+                                .put("wd", "false")
+                                .put("gl", 0)
+                                .put("pt", 0)
+                                .put("pf", "Win32")
+                                .put("ow", 1920)
+                                .put("oh", 1040)
+                                .put("av", true)
+                                .put("sc", true)
+                                .put("wk", JSONObject().put("ua", DESKTOP_UA).put("pf", "Win32"))
+                        )
                 )
                 .put("storage", JSONObject())
                 .put("attributes", JSONObject().put("entropy", "medium"))
@@ -1225,6 +1239,14 @@ class Byse : ExtractorApi() {
         for (i in 0 until sources.length()) {
             val src = sources.optJSONObject(i) ?: continue
             val streamUrl = src.optString("url").takeIf { it.startsWith("http") } ?: continue
+            // The site serves a 60s "This website copies videos without permission"
+            // warning clip (identical file id, ~759KB, 99kbps) instead of the real
+            // video when it decides the embedder is not authorised - verified live:
+            // even a real Chrome with the site's own iframe handshake gets this
+            // clip for such uploads, so it is a server-side decision, not an
+            // extractor bug. Emitting it just plays a 60s error video, so skip it
+            // and let the app fall back to the other servers (lulustream etc.).
+            if (isWarningClip(src)) continue
             val label = src.optString("label").ifBlank { src.optString("quality") }.ifBlank { "Unknown" }
             val mime = src.optString("mime_type")
             val isHls = mime.contains("mpegurl", true) || streamUrl.contains(".m3u8", true)
@@ -1245,6 +1267,20 @@ class Byse : ExtractorApi() {
             )
         }
         emitTracks(decrypted.optJSONArray("tracks"), subtitleCallback)
+    }
+
+    /**
+     * Signature of the anti-hotlink warning clip the API returns in place of the
+     * real video: ~759KB, ~99kbps "1080p" single file. A real episode or movie is
+     * orders of magnitude larger, so anything at or under ~1.5MB and ~200kbps is
+     * the dummy clip.
+     */
+    private fun isWarningClip(src: org.json.JSONObject): Boolean {
+        val size = src.optLong("size_bytes", 0)
+        val bitrate = src.optLong("bitrate_kbps", 0)
+        if (size in 1..1_500_000) return true
+        if (bitrate in 1..200) return true
+        return false
     }
 }
 
