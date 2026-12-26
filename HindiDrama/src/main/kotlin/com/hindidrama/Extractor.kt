@@ -955,7 +955,7 @@ class Byse : ExtractorApi() {
                 val c = r[i] and et
                 var a = r[i] + r[c]
                 a = rotl(a, 13)
-                a = a xor (r[(i + 1) and et] * -1640531527)
+                a = a xor (r[(i + 1) and et] * -1640531535)
                 r[i] = a
                 t[0] = t[0] xor a
                 ee(t)
@@ -971,7 +971,7 @@ class Byse : ExtractorApi() {
                 val l = r[c + a]
                 i += l
                 i = rotl(i, 5)
-                i = i xor (l * -2049366397)
+                i = i xor (l * -2048144777)
             }
             out[s] = i xor t[2]
         }
@@ -1160,7 +1160,7 @@ class Byse : ExtractorApi() {
         val difficulty = challenge.optInt("pow_difficulty", 0)
         val powToken = challenge.optString("pow_token")
         val expires = challenge.optLong("expires_in", 30)
-        val solution = solvePow(nonce, difficulty, System.currentTimeMillis() + expires.coerceIn(10, 25) * 1000L)
+        val solution = solvePow(nonce, difficulty, System.currentTimeMillis() + expires.coerceIn(10, 90) * 1000L)
             ?: return
 
         // 5. verify -> captcha token
@@ -1197,9 +1197,15 @@ class Byse : ExtractorApi() {
         val root = runCatching { JSONObject(playbackText) }.getOrNull() ?: return
         val playback = root.optJSONObject("playback") ?: return
 
-        // 7. decrypt: AES-256-GCM, key parts [version, 31-version] (1-based)
+        // 7. decrypt: AES-256-GCM, key parts [version, 31-version] (1-based).
+        //    version arrives as a JSON string ("v1") on some builds - parse leniently.
         val decrypted = runCatching {
-            val v = playback.optInt("version", 1)
+            val v = playback.opt("version").let {
+                when (it) {
+                    is Int, is Long -> (it as Number).toInt()
+                    else -> it?.toString()?.trim()?.removePrefix("v")?.toIntOrNull() ?: 1
+                }
+            }
             val parts = playback.optJSONArray("key_parts") ?: return
             val i1 = v
             val i2 = 31 - v
