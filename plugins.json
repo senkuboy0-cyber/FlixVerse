@@ -149,14 +149,14 @@
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/HindiDrama.cs3",
         "status": 1,
-        "version": 2,
+        "version": 3,
         "name": "HindiDrama",
         "internalName": "HindiDrama",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "HindiDrama - Hindi dubbed dramas, series and movies (TMDB artwork + episode info)",
-        "fileSize": 111177,
+        "fileSize": 115380,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
         "language": "hi",
         "tvTypes": [
@@ -165,7 +165,7 @@
         ],
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/HindiDrama/icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-429d6d07f4d7b2db03a4cfbeed694640d76eed74b85b146647b9a7c1e083f447"
+        "fileHash": "sha256-6d8189b7f1c32ad3d146d14951a2c0d23c231f1869de7ffe2adcf483f02a898d"
     },
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/Mlsbd.cs3",
