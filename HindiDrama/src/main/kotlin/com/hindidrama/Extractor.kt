@@ -4,6 +4,7 @@ import android.util.Base64
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.USER_AGENT
 import com.lagradost.cloudstream3.app
+import com.lagradost.cloudstream3.newSubtitleFile
 import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.ExtractorApi
@@ -1304,6 +1305,9 @@ class Vidrift : ExtractorApi() {
         /** header shape the WAF in front of /api/source accepts */
         private val xhrHeaders = mapOf(
             "User-Agent" to DESKTOP_UA,
+            "sec-ch-ua" to "\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"",
+            "sec-ch-ua-mobile" to "?0",
+            "sec-ch-ua-platform" to "\"Windows\"",
             "Accept" to "application/json, text/plain, */*",
             "Accept-Language" to "en-US,en;q=0.9",
             "Sec-Fetch-Dest" to "empty",
@@ -1326,7 +1330,7 @@ class Vidrift : ExtractorApi() {
     }
 
     /** one sub track entry from any of the three subtitle sources */
-    private fun pushSub(
+    private suspend fun pushSub(
         o: org.json.JSONObject,
         subtitleCallback: (SubtitleFile) -> Unit,
         seen: MutableSet<String>
@@ -1336,7 +1340,16 @@ class Vidrift : ExtractorApi() {
         val label = o.optString("label").ifBlank {
             o.optString("lang").ifBlank { o.optString("code").ifBlank { "Subtitle" } }
         }
-        subtitleCallback(SubtitleFile(label, u))
+        // /api/subtitles sits behind the same WAF: it 403s anything without a
+        // browser UA + the embed as referer, so the player's headers ride along
+        subtitleCallback(
+            newSubtitleFile(label, u) {
+                this.headers = mapOf(
+                    "User-Agent" to DESKTOP_UA,
+                    "Referer" to "$mainUrl/"
+                )
+            }
+        )
     }
 
     override suspend fun getUrl(
@@ -1348,14 +1361,23 @@ class Vidrift : ExtractorApi() {
         // 1. embed page -> subtitleTracks + embedMeta (token, baked links, hints)
         val docHeaders = mapOf(
             "User-Agent" to DESKTOP_UA,
-            "Referer" to "https://$PARENT/",
-            "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "sec-ch-ua" to "\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"",
+            "sec-ch-ua-mobile" to "?0",
+            "sec-ch-ua-platform" to "\"Windows\"",
+            "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
             "Accept-Language" to "en-US,en;q=0.9",
+            "Referer" to "https://$PARENT/",
             "Sec-Fetch-Dest" to "iframe",
             "Sec-Fetch-Mode" to "navigate",
-            "Sec-Fetch-Site" to "cross-site"
+            "Sec-Fetch-Site" to "cross-site",
+            "Upgrade-Insecure-Requests" to "1"
         )
-        val html = runCatching { app.get(url, headers = docHeaders).text }.getOrNull() ?: return
+        var page = runCatching { app.get(url, headers = docHeaders) }.getOrNull()
+        if (page != null && (page.text.contains("Just a moment") || page.text.contains("challenge-platform"))) {
+            // rare interstitial challenge - clear it and retry once
+            runCatching { page = app.get(url, headers = docHeaders, interceptor = CloudflareKiller()) }.getOrNull()
+        }
+        val html = page?.text ?: return
 
         val meta = runCatching {
             JSONObject(
@@ -1473,15 +1495,20 @@ class Vidrift : ExtractorApi() {
             val parent = meta.optString("parent").takeIf { it.isNotBlank() } ?: PARENT
 
             for (provider in cascade) {
-                val res = runCatching {
-                    app.get(
-                        url = "$mainUrl/api/source/$path?token=" +
-                            java.net.URLEncoder.encode(token, "UTF-8") +
-                            "&provider=$provider&parent=$parent",
-                        headers = xhrHeaders + mapOf("Origin" to mainUrl, "Referer" to url)
-                    )
-                }.getOrNull() ?: continue
-                if (!res.isSuccessful) continue
+                val apiUrl = "$mainUrl/api/source/$path?token=" +
+                    java.net.URLEncoder.encode(token, "UTF-8") +
+                    "&provider=$provider&parent=$parent" +
+                    // non-HEVC player hint, same as the site's own player sends
+                    "&hevc=0"
+                val apiHeaders = xhrHeaders + mapOf("Origin" to mainUrl, "Referer" to url)
+                var res = runCatching { app.get(apiUrl, headers = apiHeaders) }.getOrNull()
+                // WAF hard day: a plain retry through the CF solver
+                if (res != null && !res.isSuccessful) {
+                    res = runCatching {
+                        app.get(apiUrl, headers = apiHeaders, interceptor = CloudflareKiller())
+                    }.getOrNull()
+                }
+                if (res == null || !res.isSuccessful) continue
 
                 val obj = runCatching { JSONObject(res.text) }.getOrNull() ?: continue
                 if (!obj.optBoolean("success", false)) continue
