@@ -47,6 +47,7 @@ jobs:
           ./gradlew FlixHub:make
           ./gradlew ZXCStream:make
           ./gradlew HindiDrama:make
+          ./gradlew Fibwatch:make
           ./gradlew makePluginsJson
           mkdir -p build
           cp Mlsbd/build/*.cs3 build/
@@ -65,6 +66,7 @@ jobs:
           cp FlixHub/build/*.cs3 build/
           cp ZXCStream/build/*.cs3 build/
           cp HindiDrama/build/*.cs3 build/
+          cp Fibwatch/build/*.cs3 build/
           echo '{
             "name": "FlixVerse",
             "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/assets/icons/transparency.png",
