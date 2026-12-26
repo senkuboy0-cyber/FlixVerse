@@ -64,14 +64,14 @@
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/Fibwatch.cs3",
         "status": 1,
-        "version": 1,
+        "version": 2,
         "name": "Fibwatch",
         "internalName": "Fibwatch",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "Fibwatch - Bangli-Kolkata Movies, Bangla Dubbed, Webseries, Hindi & Hindi-Dubbed Movies and Drama",
-        "fileSize": 50977,
+        "fileSize": 61037,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
         "language": "bn",
         "tvTypes": [
@@ -81,7 +81,7 @@
         ],
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/Fibwatch/icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-c63c3adbc0c289fd047f231ec04e4f32deca35de283815f8504569ade4355d0e"
+        "fileHash": "sha256-19706e55716a374a6f307a4b6d5b6d2cc5292a2be9eb5bdcbbb0267fe376a093"
     },
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/FlixHub.cs3",
