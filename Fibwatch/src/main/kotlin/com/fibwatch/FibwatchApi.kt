@@ -59,6 +59,15 @@ class FibSite(
             domains
         }
     }
+
+    /**
+     * Headers the app must send to load images of this site: the fibwatch
+     * image CDN (xwerfv.b-cdn.net) answers 403 without a fibwatch Referer -
+     * any mirror domain of the site is accepted. The fibdrama CDN and TMDB
+     * ignore headers entirely, so one map fits every artwork source.
+     */
+    fun refererHeaders(): Map<String, String> =
+        mapOf("Referer" to "${domainOrder().first()}/")
 }
 
 @JsonIgnoreProperties(ignoreUnknown = true)

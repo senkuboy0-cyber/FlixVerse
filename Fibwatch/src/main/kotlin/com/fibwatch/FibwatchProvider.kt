@@ -72,12 +72,17 @@ data class TmdbArtwork(
  * be mistaken for the anchor. Titles without a year are cut at the first
  * episode marker or audio/source tag word instead.
  *
- * Search: (1) name + year (primary_release_year / first_air_date_year),
- * (2) only when (1) is empty, name without the year. A result whose
- * title / name / original_title / original_name is not exactly the cleaned
- * name (case and spacing ignored) is discarded even when its year matches.
- * Final pick among the name matches: exact year, then +/-1 year, then the
- * only name match, otherwise nothing from TMDB.
+ * Search ladder, run on the primary kind and again on the other kind when it
+ * dead-ends: (1) exact-name results of the name + year search
+ * (primary_release_year / first_air_date_year), then of the plain name
+ * search; a result whose title / name / original_title / original_name is
+ * not exactly the cleaned name (case and spacing ignored) is discarded even
+ * when its year matches. Final pick among the name matches: exact year, then
+ * +/-1 year, then the only name match. (2) A search that returns exactly ONE
+ * result in total is trusted even when the name differs - that is the
+ * translated-title case, e.g. "Sultan Salahuddin Ayyubi" only exists on TMDB
+ * as "Saladin: The Conquerer of Jerusalem" ("Kudüs Fatihi: Selahaddin
+ * Eyyubi"). Otherwise nothing from TMDB.
  *
  * Artwork language priority - poster: en, hi, bn, any;
  * backdrop: no language, en, hi, bn, any; logo: en, no language, hi, bn, any
@@ -224,14 +229,21 @@ private object FibwatchTmdb {
     }
 
     /**
-     * TMDB lookup for one site title. `key` picks the api key - the details
-     * page runs on its dedicated key, list lookups on their category keys.
+     * TMDB lookup for one site title.
+     *
+     * `key` picks the api key - the details page runs on its dedicated key,
+     * list lookups on their category keys. `preferSeries` tells the ladder
+     * which kind to search first (the main page sections know it, the details
+     * page knows it from the episode switchers); null falls back to the
+     * episode markers of the title. When the primary kind dead-ends the other
+     * kind runs through the same ladder, because a series without episode
+     * markers would otherwise be searched as a movie and vice versa.
      * withOverview also pulls the TMDB description (details page only).
-     * Returns empty artwork when TMDB has no exact match.
+     * Returns empty artwork when both kinds come up empty.
      */
     suspend fun artwork(
         siteTitle: String,
-        isSeries: Boolean,
+        preferSeries: Boolean?,
         key: String,
         withOverview: Boolean = false,
     ): TmdbArtwork {
@@ -239,30 +251,64 @@ private object FibwatchTmdb {
             val (name, year) = cleanTitle(siteTitle)
             if (name.isBlank()) return TmdbArtwork()
 
-            val kind = if (isSeries) "tv" else "movie"
             val query = URLEncoder.encode(name, "UTF-8")
 
-            suspend fun search(extra: String): List<TmdbSearchItem> =
+            /** raw (unfiltered) search results of one kind */
+            suspend fun rawSearch(kind: String, extra: String): List<TmdbSearchItem> =
                 runCatching {
                     mapper.readValue<TmdbSearchResponse>(
                         app.get("$API/search/$kind?api_key=$key&query=$query$extra").text
                     )
-                }.getOrNull()?.results.orEmpty().filter { it.id != null && it.sameName(name) }
+                }.getOrNull()?.results.orEmpty().filter { it.id != null }
 
-            // step 1: name + year; step 2 (only when step 1 is empty): name only
-            val yearParam = if (kind == "movie") "primary_release_year" else "first_air_date_year"
-            var matches = if (year != null) search("&$yearParam=$year") else emptyList()
-            if (matches.isEmpty()) matches = search("")
-            if (matches.isEmpty()) return TmdbArtwork()
+            /**
+             * Matching ladder on one kind; null = dead end.
+             * 1. exact-name matches of the name + year search, then - when
+             *    that has none, the year filter hides dubs whose site year is
+             *    the dub year - of the plain name search; pick among them:
+             *    exact year, +/-1 year, the only one
+             * 2. exactly one raw result in total -> trust it (translated
+             *    title, e.g. "Sultan Salahuddin Ayyubi" = "Saladin: The
+             *    Conquerer of Jerusalem"); the cross-kind retry additionally
+             *    demands the result near the site year, so a lone same-named
+             *    entry from decades ago is not mistaken for a dub
+             */
+            suspend fun ladder(kind: String, maxSingleYearDrift: Int): TmdbSearchItem? {
+                val yearParam =
+                    if (kind == "movie") "primary_release_year" else "first_air_date_year"
+                val withYear =
+                    if (year != null) rawSearch(kind, "&$yearParam=$year") else emptyList()
+                val withoutYear = rawSearch(kind, "")
 
-            // final pick: exact year -> +/-1 year -> the only name match -> nothing
-            val match = if (year != null) {
-                matches.firstOrNull { it.year() == year }
-                    ?: matches.firstOrNull { m -> m.year()?.let { abs(it - year) <= 1 } == true }
-                    ?: matches.singleOrNull()
-            } else {
-                matches.singleOrNull()
-            } ?: return TmdbArtwork()
+                val byNameWithYear = withYear.filter { it.sameName(name) }
+                val byName = if (byNameWithYear.isNotEmpty()) byNameWithYear
+                else withoutYear.filter { it.sameName(name) }
+                val strict = if (byName.isEmpty()) {
+                    null
+                } else if (year != null) {
+                    byName.firstOrNull { it.year() == year }
+                        ?: byName.firstOrNull { m -> m.year()?.let { abs(it - year) <= 1 } == true }
+                        ?: byName.singleOrNull()
+                } else {
+                    byName.singleOrNull()
+                }
+                if (strict != null) return strict
+
+                val single = withYear.singleOrNull() ?: withoutYear.singleOrNull() ?: return null
+                val drift = if (year == null) 0 else single.year()?.let { abs(it - year) }
+                return if (drift == null || drift <= maxSingleYearDrift) single else null
+            }
+
+            val primary = when (preferSeries) {
+                true -> "tv"
+                false -> "movie"
+                null -> if (looksLikeSeries(siteTitle)) "tv" else "movie"
+            }
+            val secondary = if (primary == "tv") "movie" else "tv"
+            val (kind, match) = (
+                ladder(primary, Int.MAX_VALUE)?.let { primary to it }
+                    ?: ladder(secondary, 5)?.let { secondary to it }
+                    ) ?: return TmdbArtwork()
 
             val images = runCatching {
                 mapper.readValue<TmdbImagesResponse>(
@@ -306,6 +352,8 @@ private object FibwatchTmdb {
  * TMDB supplies the posters on the main page / search / recommendations and
  * poster + backdrop + logo + description on the details page - anything TMDB
  * does not deliver falls back to the site's own thumbnail / description.
+ * Every image also carries the site Referer: the fibwatch image CDN answers
+ * 403 without it, TMDB and the fibdrama CDN accept anything.
  */
 class FibwatchProvider : MainAPI() {
     override var mainUrl = "https://fibwatch.art"
@@ -328,6 +376,20 @@ class FibwatchProvider : MainAPI() {
     private fun seriesType(site: FibSite): TvType =
         if (site.id == FibwatchApi.FIBDRAMA.id) TvType.AsianDrama else TvType.TvSeries
 
+    /**
+     * Which kind of content a main page section holds - steers the TMDB search.
+     * "Bangla Dubbed" mixes movies and series, so it stays null (episode-marker
+     * guess plus the cross-kind retry).
+     */
+    private val sectionSeriesHint = mapOf(
+        "Bangli-Kolkata Movies" to false,
+        "Bangla Dubbed" to null,
+        "Webseries" to true,
+        "Hindi Movies" to false,
+        "Hindi-Dubbed Movies" to false,
+        "Drama" to true,
+    )
+
     // ---------------- Home ----------------
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
@@ -337,11 +399,11 @@ class FibwatchProvider : MainAPI() {
 
         val items = data?.items.orEmpty()
             .filter { !it.videoId.isNullOrBlank() && !it.title.isNullOrBlank() }
-        // this category always runs on its own TMDB key; poster falls back to the site thumbnail
+        // this category always runs on its own TMDB key and its section tells
+        // the search which kind to look for; poster falls back to the site thumbnail
         val key = FibwatchTmdb.keyForCategory(request.name)
-        val art = items.amap {
-            FibwatchTmdb.artwork(it.title!!, FibwatchTmdb.looksLikeSeries(it.title!!), key)
-        }
+        val hint = sectionSeriesHint[request.name]
+        val art = items.amap { FibwatchTmdb.artwork(it.title!!, hint, key) }
         val list = items.mapIndexedNotNull { i, item -> item.toSearch(site, art.getOrNull(i)?.poster) }
 
         val hasMore = list.isNotEmpty() && (data?.pages ?: 0) > page
@@ -360,11 +422,10 @@ class FibwatchProvider : MainAPI() {
                 .filter { !it.videoId.isNullOrBlank() && !it.title.isNullOrBlank() }
                 .map { site to it }
         }
-        // search results span categories, so their lookups rotate over the list keys
+        // search results span categories, so their lookups rotate over the
+        // list keys and the kind comes from the episode markers alone
         val art = items.amap { (_, item) ->
-            FibwatchTmdb.artwork(
-                item.title!!, FibwatchTmdb.looksLikeSeries(item.title!!), FibwatchTmdb.nextListKey(),
-            )
+            FibwatchTmdb.artwork(item.title!!, null, FibwatchTmdb.nextListKey())
         }
         val list = items.mapIndexedNotNull { i, (site, item) ->
             item.toSearch(site, art.getOrNull(i)?.poster)
@@ -390,14 +451,19 @@ class FibwatchProvider : MainAPI() {
         val poster = tmdbPoster ?: thumbnail?.takeIf { it.isNotBlank() }
         val shownTitle = FibwatchTmdb.displayTitle(fullTitle)
         val year = FibwatchTmdb.titleYear(fullTitle)
+        // the site Referer unlocks the site CDN thumbnails; TMDB ignores
+        // headers, so the same map fits both artwork sources
+        val headers = site.refererHeaders()
         return if (FibwatchTmdb.looksLikeSeries(fullTitle)) {
             newTvSeriesSearchResponse(shownTitle, url, seriesType(site)) {
                 this.posterUrl = poster
+                this.posterHeaders = headers
                 this.year = year
             }
         } else {
             newMovieSearchResponse(shownTitle, url, TvType.Movie) {
                 this.posterUrl = poster
+                this.posterHeaders = headers
                 this.year = year
             }
         }
@@ -428,9 +494,7 @@ class FibwatchProvider : MainAPI() {
         val related = video.related.orEmpty()
             .filter { !it.videoId.isNullOrBlank() && !it.title.isNullOrBlank() }
         val relatedArt = related.amap {
-            FibwatchTmdb.artwork(
-                it.title!!, FibwatchTmdb.looksLikeSeries(it.title!!), FibwatchTmdb.nextListKey(),
-            )
+            FibwatchTmdb.artwork(it.title!!, null, FibwatchTmdb.nextListKey())
         }
         val recs = related.mapIndexedNotNull { i, item ->
             item.toSearch(site, relatedArt.getOrNull(i)?.poster)
@@ -443,12 +507,14 @@ class FibwatchProvider : MainAPI() {
         val isSeries = episodes.isNotEmpty() || FibwatchTmdb.looksLikeSeries(fullTitle)
 
         // details run on the dedicated key and also pull the TMDB description;
-        // anything TMDB does not deliver falls back to the site's own assets
+        // anything TMDB does not deliver falls back to the site's own assets,
+        // and every image carries the site Referer (CDN hotlink protection)
         val art = FibwatchTmdb.artwork(fullTitle, isSeries, FibwatchTmdb.DETAIL_KEY, withOverview = true)
         val poster = art.poster ?: sitePoster
         val background = art.backdrop ?: sitePoster
         val plot = art.overview ?: sitePlot
         val year = FibwatchTmdb.titleYear(fullTitle)
+        val headers = site.refererHeaders()
 
         if (episodes.isNotEmpty()) {
             return newTvSeriesLoadResponse(
@@ -464,6 +530,7 @@ class FibwatchProvider : MainAPI() {
                 this.posterUrl = poster
                 this.backgroundPosterUrl = background
                 this.logoUrl = art.logo
+                this.posterHeaders = headers
                 this.year = year
                 this.plot = plot
                 this.recommendations = recs
@@ -474,6 +541,7 @@ class FibwatchProvider : MainAPI() {
             this.posterUrl = poster
             this.backgroundPosterUrl = background
             this.logoUrl = art.logo
+            this.posterHeaders = headers
             this.year = year
             this.plot = plot
             this.recommendations = recs
