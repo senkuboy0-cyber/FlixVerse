@@ -36,7 +36,6 @@ jobs:
           ./gradlew MovieBox:make
           ./gradlew FourKHDHub:make
           ./gradlew OttBangla:make
-          ./gradlew StoryTv:make
           ./gradlew MovieLinkBD:make
           ./gradlew MovieDokan:make
           ./gradlew Einthusan:make
@@ -55,7 +54,6 @@ jobs:
           cp MovieBox/build/*.cs3 build/
           cp FourKHDHub/build/*.cs3 build/
           cp OttBangla/build/*.cs3 build/
-          cp StoryTv/build/*.cs3 build/
           cp MovieLinkBD/build/*.cs3 build/
           cp MovieDokan/build/*.cs3 build/
           cp Einthusan/build/*.cs3 build/
