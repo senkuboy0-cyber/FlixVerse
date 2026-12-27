@@ -278,6 +278,27 @@
         "fileHash": "sha256-484e340878a71e089de713d4ff93326fc5c55210a245b417973c9383b167a795"
     },
     {
+        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/Movies4u.cs3",
+        "status": 1,
+        "version": 1,
+        "name": "Movies4u",
+        "internalName": "Movies4u",
+        "authors": [
+            "senkuboy0-cyber"
+        ],
+        "description": "Movies4u Movies and Series (all qualities, TMDB artwork + episode info)",
+        "fileSize": 101330,
+        "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
+        "language": "hi",
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/Movies4u/icon.png",
+        "apiVersion": 1,
+        "fileHash": "sha256-be4e358fa5005d2b2127d259cb316dea653a4ff77b806fa500ea251d5a21f110"
+    },
+    {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/OttBangla.cs3",
         "status": 1,
         "version": 4,
