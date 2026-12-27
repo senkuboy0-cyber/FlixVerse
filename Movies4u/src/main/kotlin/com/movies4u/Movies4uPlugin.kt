@@ -14,6 +14,7 @@ class Movies4uPlugin : Plugin() {
         // mainUrl prefix routes every domain of that family through
         // loadExtractor.
         registerExtractorAPI(HubCloud())       // hubcloud.* drive + box pages
+        registerExtractorAPI(VCloud())         // vcloud.my (old hubcloud front)
         registerExtractorAPI(Gdflix())         // gdflix.* file pages (cflare/cloud flow)
         registerExtractorAPI(DriveBot())       // drivebot.* mirrors (GDFlix drivebot button)
         registerExtractorAPI(GoFile())         // gofile.io (HubCloud box button)

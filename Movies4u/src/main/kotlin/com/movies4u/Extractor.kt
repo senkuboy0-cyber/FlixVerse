@@ -306,6 +306,26 @@ object Seal {
         }
         return out.distinctBy { it.second }
     }
+
+    /**
+     * Mirror hosts of the /range/ CDN from the decrypted `p.rv` patch entry
+     * (player.js rotates the host part of the stream url through them).
+     */
+    fun pickMirrorHosts(entries: JsonNode?): List<String> {
+        if (entries == null || !entries.isArray) return emptyList()
+        for (entry in entries) {
+            if (!entry.isArray || entry.size() < 2) continue
+            val path = entry.get(0)
+            if (path?.takeIf { it.isArray && path.size() > 0 }?.get(path.size() - 1)?.asText() != "rv") continue
+            val node = entry.get(1) ?: continue
+            val hosts = mutableListOf<String>()
+            if (node.isArray) {
+                node.forEach { h -> h.takeIf { it.isTextual }?.asText()?.let { hosts.add(it) } }
+            }
+            return hosts.filter { it.startsWith("http") }
+        }
+        return emptyList()
+    }
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -345,11 +365,15 @@ internal object Emit {
 
 // ─────────────────────────────────────────────────────────────
 // PlayDrive  (playdrive.vip/e/<code> - the watch-online iframe
-// of every Movies4u post)
+// of every Movies4u post; /e/<code>/s-XX/ep-YY picks a series
+// episode)
 //
 // The playable stream is sealed in window.__PA_PLAY__.k and
-// unlocked by Seal (proof of work + XOR); the m3u8 needs the
-// watch page as referer.
+// unlocked by Seal (proof of work + XOR). The decrypted patch
+// also carries `rv` - mirror hosts for the /range/ CDN path
+// (player.js rotates the host on failures). The primary url and
+// every mirror are emitted so the app can try each when one
+// host is blocked for the user's network.
 // ─────────────────────────────────────────────────────────────
 
 open class PlayDrive : ExtractorApi() {
@@ -377,12 +401,34 @@ open class PlayDrive : ExtractorApi() {
                     this.quality = Qualities.Unknown.value
                 }
             )
+            // range-CDN mirrors: same path on the rv hosts (player.js just
+            // swaps the host part); emitted as extra sources
+            Seal.pickMirrorHosts(entries).forEach { host ->
+                val mirror = swapHost(streamUrl, host) ?: return@forEach
+                if (mirror == streamUrl) return@forEach
+                callback(
+                    newExtractorLink(name, "$name Mirror", mirror, ExtractorLinkType.M3U8) {
+                        this.referer = "${getBaseUrl(url)}/"
+                        this.quality = Qualities.Unknown.value
+                    }
+                )
+            }
             Seal.pickSubtitles(entries).forEach { (lang, file) ->
                 subtitleCallback(com.lagradost.cloudstream3.newSubtitleFile(lang, file))
             }
         } catch (_: Exception) {
             // nothing emitted
         }
+    }
+
+    /** replace the host of a url, keeping scheme, path and query */
+    private fun swapHost(url: String, newHost: String): String? = try {
+        val host = newHost.removePrefix("https://").removePrefix("http://").trimEnd('/')
+        val uri = java.net.URI(url)
+        "${uri.scheme}://$host${uri.rawPath}" +
+            (uri.rawQuery?.let { "?$it" } ?: "")
+    } catch (_: Exception) {
+        null
     }
 }
 
@@ -406,7 +452,6 @@ open class HubCloud : ExtractorApi() {
     override var name = "HubCloud"
     override var mainUrl = "hubcloud"
     override val requiresReferer = false
-
     companion object {
         private const val DEAD_PIXEL = "negn6f"
         private const val MEGA_API = "https://g.api.mega.co.nz/cs"
@@ -427,7 +472,9 @@ open class HubCloud : ExtractorApi() {
         } catch (_: Exception) {
             // nothing emitted
         }
-    }    /** hubcloud /box/<id>: the buttons live behind the ?t= generate anchor. */
+    }
+
+    /** hubcloud /box/<id>: the buttons live behind the ?t= generate anchor. */
     private suspend fun boxPage(url: String, callback: (ExtractorLink) -> Unit) {
         val page = app.get(url, headers = SITE_UA)
         val fileName = page.document.title() ?: ""
@@ -451,11 +498,24 @@ open class HubCloud : ExtractorApi() {
     /** hubcloud /drive/<id>: page -> gamerxyt hubcloud.php -> server buttons. */
     private suspend fun drivePage(url: String, callback: (ExtractorLink) -> Unit) {
         val drivePage = app.get(url, headers = SITE_UA)
-        val gamer = drivePage.document.selectFirst("a#download")?.attr("href")?.takeIf { it.startsWith("http") }
-            ?: Regex("""var url\s*=\s*['"]([^'"]+)['"]""").find(drivePage.text)?.groupValues?.get(1)
+        val doc = drivePage.document
+        val gamer = doc.selectFirst("a#download")?.attr("href")?.takeIf { it.startsWith("http") }
+            ?: Regex("""var url\s*=\s*['"]([^'"]+)['"]""").find(doc.toString())?.groupValues?.get(1)
+            // vcloud.my (the old hubcloud front): var url = atob(atob('...'))
+            ?: extractDoubleAtob(doc.toString())
             ?: return
         val gamerPage = app.get(gamer, headers = SITE_UA, referer = drivePage.url)
         pageButtons(gamerPage.document, HashSet(), callback)
+    }
+
+    /** `var url = atob(atob('...'))` - the double-base64 link form of vcloud.my pages */
+    private fun extractDoubleAtob(html: String): String? {
+        val b64 = Regex("""var\s+url\s*=\s*atob\s*\(\s*atob\s*\(\s*['"]([^'"]+)['"]""")
+            .find(html)?.groupValues?.get(1) ?: return null
+        return runCatching {
+            val first = String(Base64.decode(b64, Base64.DEFAULT), Charsets.UTF_8)
+            String(Base64.decode(first, Base64.DEFAULT), Charsets.UTF_8)
+        }.getOrNull()?.takeIf { it.startsWith("http") }
     }
 
     /**
@@ -741,6 +801,12 @@ open class HubCloud : ExtractorApi() {
         if (!direct.startsWith("http") || direct.contains("transfer.it")) return
         Emit.link("MGT", "", direct, null, seenUrls, callback)
     }
+}
+
+/** vcloud.my - the old hubcloud front used by the site's earlier posts. */
+class VCloud : HubCloud() {
+    override var name = "V-Cloud"
+    override var mainUrl = "vcloud"
 }
 
 // ─────────────────────────────────────────────────────────────

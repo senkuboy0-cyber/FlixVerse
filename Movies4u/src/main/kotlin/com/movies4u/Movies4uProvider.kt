@@ -23,6 +23,28 @@ data class M4uFile(
     val episode: Int? = null
 )
 
+/**
+ * A parsed m4ulinks middle page. It is either
+ *  - episode pages (series): "-:Episodes: N:-" h5 headings, each with its own
+ *    host buttons, or
+ *  - quality pages (movies and single-file packs): "480p [650MB]" h4
+ *    headings, each quality with its own host buttons.
+ */
+data class M4uPage(
+    /** (episode number -> host links), empty on quality pages */
+    val episodes: Map<Int, List<String>> = emptyMap(),
+    /** (quality heading -> host links), empty on episode pages */
+    val qualities: List<Pair<String, List<String>>> = emptyList()
+)
+
+/** Metadata of the PA player watch embed (window.__PA_SERIES__). */
+data class PaSeriesMeta(
+    val imdbId: String? = null,
+    val title: String? = null,
+    val poster: String? = null,
+    val backdrop: String? = null
+)
+
 class Movies4uProvider : MainAPI() {
     override var mainUrl = "https://new12.movies4u.garden"
     override var name = "Movies4u"
@@ -48,7 +70,7 @@ class Movies4uProvider : MainAPI() {
         /** hosts a download/watch button can point at that this extension can play */
         private val TARGET_HOST = Regex(
             """(?i)(hubcloud\.|gdflix|drivebot|gofile\.io|playdrive\.vip|fuckingfast\.net""" +
-                """|transfer\.it|pixeldrain)"""
+                """|transfer\.it|pixeldrain|vcloud\.my)"""
         )
 
         private val headers = SITE_UA
@@ -58,15 +80,38 @@ class Movies4uProvider : MainAPI() {
         }
 
         /**
-         * "Ramayana: Rise of a Legend (2026) WEB-DL [Hindi + Multi Audio] Full Movie 480p | ..."
-         *   -> "Ramayana: Rise of a Legend (2026)"
-         * Everything after the first (...) bracket is cut; titles without a
-         * bracket are cut at the first quality marker / pipe.
+         * Display title shown everywhere in the app (mainpage, search, recs,
+         * details). Keeps the identity parts of the site title and drops the
+         * release-note noise:
+         *
+         *  "Taqdeer (2020) Season 1 Complete Hoichoi Original WEB Series ..." -> "Taqdeer (2020) Season 1"
+         *  "Girls Hostel (Season 1) Hindi Complete Netflix WEB Series ..."    -> "Girls Hostel (Season 1)"
+         *  "Ramayana: ... (2026) WEB-DL [Hindi + Multi Audio] Full Movie ..." -> "Ramayana: ... (2026)"
+         *  "[18+] Game of Thrones (Season 1-8) ..."                           -> "Game of Thrones (Season 1-8)"
+         *
+         * A "Season N(-M)" right after the year (or the bracketed "(Season
+         * N)" form) is kept - otherwise the season would be invisible.
          */
         fun displayTitle(rawTitle: String): String {
-            val t = rawTitle.trim()
-            val m = Regex("""^(.*?\((?:\d{4}|Season[^)]*)\))""", RegexOption.IGNORE_CASE).find(t)
-            if (m != null) return m.groupValues[1].trim()
+            var t = rawTitle.trim()
+            t = Regex("""^\s*\[18\+\]\s*""").replace(t, "")
+
+            // "Name (YYYY) Season N ...": keep name + year + season chunk
+            Regex("""^(.*?)\s*\((\d{4})\)\s*(.*)$""").find(t)?.let { m ->
+                val name = m.groupValues[1].trim()
+                val year = m.groupValues[2]
+                val rest = m.groupValues[3].trim()
+                val season = Regex("""^Season\s*\d+(?:\s*[-–]\s*\d+)?""", RegexOption.IGNORE_CASE)
+                    .find(rest)?.value?.trim()
+                return if (season != null) "$name ($year) $season" else "$name ($year)"
+            }
+
+            // "Name (Season N) ...": keep name + season bracket
+            Regex("""^(.*?)\s*\((Season[^)]*)\)""", RegexOption.IGNORE_CASE).find(t)?.let { m ->
+                return "${m.groupValues[1].trim()} (${m.groupValues[2].trim()})"
+            }
+
+            // no year, no season bracket: cut at the first quality marker
             var cut = t
             for (marker in listOf(
                 "WEB-DL", "WEBRip", "HDTC", "HDCam", "CAMRip", "HDRip", "BluRay", "DVDRip",
@@ -81,8 +126,19 @@ class Movies4uProvider : MainAPI() {
                 .ifBlank { t.substringBefore("|").trim() }
         }
 
-        /** Poster-corner badge for mainpage and search cards: 4K / CAMHD / BluRay / ... */
-        fun badge(title: String): SearchQuality? = when {
+        /**
+         * Poster-corner badge for mainpage and search cards: 4K / CAMHD / HD /
+         * WEB-DL / ... . Sources, best first:
+         *  1. the card's own ".video-label" span (the site's clean badge text)
+         *  2. quality markers inside the raw title (lookup.php hits carry no
+         *     span, only the post_title)
+         */
+        fun badge(label: String?, title: String): SearchQuality? {
+            label?.let { getQualityFromString(it)?.let { q -> return q } }
+            return badgeFromTitle(title)
+        }
+
+        private fun badgeFromTitle(title: String): SearchQuality? = when {
             Regex("""(?i)\bDS4K\b|\b4K\b|2160p|\bUHD\b""").containsMatchIn(title) -> SearchQuality.FourK
             Regex("""(?i)HDTC|HDCam|CAMRip|HDTS|HQ-HDTC""").containsMatchIn(title) -> SearchQuality.HdCam
             Regex("""(?i)BluRay|BRRip""").containsMatchIn(title) -> SearchQuality.BlueRay
@@ -157,7 +213,7 @@ class Movies4uProvider : MainAPI() {
         val title = displayTitle(rawTitle)
         val poster = upscalePoster(img?.attr("src")?.ifBlank { null } ?: img?.attr("data-src"))
         val year = Regex("""\((\d{4})\)""").find(rawTitle)?.groupValues?.get(1)?.toIntOrNull()
-        val quality = badge(rawTitle)
+        val quality = badge(selectFirst(".video-label")?.text()?.trim(), rawTitle)
         return if (isSeriesPost(href, rawTitle)) {
             newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
                 this.posterUrl = poster
@@ -180,7 +236,7 @@ class Movies4uProvider : MainAPI() {
         val title = displayTitle(rawTitle)
         val poster = upscalePoster(postThumbnail)
         val year = Regex("""\((\d{4})\)""").find(rawTitle)?.groupValues?.get(1)?.toIntOrNull()
-        val quality = badge(rawTitle)
+        val quality = movieQuality?.let { badge(it, rawTitle) } ?: badge(null, rawTitle)
         return if (isSeriesPost(href, rawTitle)) {
             newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
                 this.posterUrl = poster
@@ -205,7 +261,6 @@ class Movies4uProvider : MainAPI() {
         val title = displayTitle(rawTitle)
 
         val year = Regex("""\((\d{4})\)""").find(rawTitle)?.groupValues?.get(1)?.toIntOrNull()
-            ?: doc.selectFirst("meta[property=og:image]")?.attr("content")?.let { null }
             ?: infoBlockYear(doc)
 
         val rating = Regex("""IMDb\s*Rating\s*:-\s*([0-9.]+)\s*/\s*10""", RegexOption.IGNORE_CASE)
@@ -221,26 +276,65 @@ class Movies4uProvider : MainAPI() {
 
         val poster = upscalePoster(doc.selectFirst("meta[property=og:image]")?.attr("content")?.ifBlank { null })
 
-        // watch-online iframe (playdrive.vip)
+        // watch-online iframe (playdrive.vip) - one embed covers the whole
+        // series; per-episode urls are built from it in loadSeries
         val watchUrl = doc.selectFirst("iframe[src*=playdrive]")?.attr("abs:src")
 
-        // recommendations
-        val recs = doc.select("h2").firstOrNull {
-            it.text().contains("You May Also Like", true)
-        }?.nextElementSibling()?.select("article.post")?.mapNotNull { it.toSearch() }
+        // the PA player embed carries exact metadata (imdb/tmdb ids, real
+        // show title, artwork); it beats guessing from the site title
+        val paMeta = watchUrl?.let { fetchPaMeta(it) }
+
+        // recommendations: every card lives in the shared .related-posts
+        // container right after the "You May Also Like" heading
+        val recs = doc.selectFirst("div.related-posts")?.select("article.post")
+            ?.mapNotNull { it.toSearch() }
             ?.filter { it.url != url }
-            ?: doc.select("article.post").takeLast(6).mapNotNull { it.toSearch() }
-                .filter { it.url != url }
+            .orEmpty()
 
         // download sections: h4 "Season N ... quality [size]" (series) or
         // h4 "Name ... quality [size]" (movie), each followed by button anchors
         val sections = downloadSections(doc)
 
-        return if (isSeriesPost(url, rawTitle)) {
-            loadSeries(url, title, year, imdbId, score, plot, poster, watchUrl, sections)
-        } else {
-            loadMovie(url, title, year, imdbId, score, plot, poster, watchUrl, recs, sections)
+        // fetch every unique m4ulinks page once (several headings can share
+        // one page) and parse it into either episode entries or quality blocks
+        val m4uPages = HashMap<String, M4uPage>()
+        sections.forEach { (_, links) ->
+            links.forEach { m4u ->
+                if (!m4uPages.containsKey(m4u)) {
+                    m4uPages[m4u] = fetchM4uPage(m4u)
+                }
+            }
         }
+
+        val hasEpisodes = m4uPages.values.any { it.episodes.isNotEmpty() }
+
+        return if (isSeriesPost(url, rawTitle) && hasEpisodes) {
+            loadSeries(url, title, year, imdbId ?: paMeta?.imdbId, score, plot, poster, watchUrl, recs, sections, m4uPages)
+        } else {
+            // movies - and "series" posts whose downloads are single-file
+            // packs (e.g. "Complete Series 480p [700MB]" with one file per
+            // quality): shown as a movie so the files stay playable
+            loadMovie(url, title, year, imdbId ?: paMeta?.imdbId, score, plot, poster, watchUrl, recs, sections, m4uPages)
+        }
+    }
+
+    /**
+     * Metadata of the PA player embed (window.__PA_SERIES__ on the watch
+     * page): exact imdb id, tmdb artwork and the real show title. The
+     * embed redirects /e/<code> to its current episode page, so following
+     * redirects is enough.
+     */
+    private suspend fun fetchPaMeta(watchUrl: String): PaSeriesMeta? {
+        return runCatching {
+            val html = app.get(watchUrl, headers = headers).text
+            val node = Seal.extractJson(html, "window.__PA_SERIES__") ?: return null
+            PaSeriesMeta(
+                imdbId = node.get("imdb_id")?.takeIf { it.isTextual }?.asText(),
+                title = node.get("title")?.takeIf { it.isTextual }?.asText(),
+                poster = node.get("poster")?.takeIf { it.isTextual }?.asText(),
+                backdrop = node.get("backdrop")?.takeIf { it.isTextual }?.asText()
+            )
+        }.getOrNull()
     }
 
     /** "Released Year: 2026" from the info block (series pages). */
@@ -294,17 +388,23 @@ class Movies4uProvider : MainAPI() {
         poster: String?,
         watchUrl: String?,
         recs: List<SearchResponse>,
-        sections: List<Pair<String, List<String>>>
+        sections: List<Pair<String, List<String>>>,
+        m4uPages: Map<String, M4uPage>
     ): LoadResponse {
         val files = mutableListOf<M4uFile>()
 
-        // each section = one quality/variant; fetch its m4ulinks page for the hosts
-        sections.forEach { (heading, links) ->
-            val label = sectionLabel(heading)
-            links.forEach { m4u ->
-                val hosts = m4ulinksHosts(m4u) ?: return@forEach
-                if (hosts.isEmpty()) return@forEach
-                files.add(M4uFile("$label · ${hostVariant(hosts)}", hosts))
+        // every quality block of every linked m4ulinks page: each quality
+        // ("480p [650MB]", "720p HEVC [1.1GB]", ...) carries its own host
+        // links (hubcloud / gdflix / vcloud ids differ per quality)
+        val seenQualities = HashSet<String>()
+        for ((_, links) in sections) {
+            for (m4u in links) {
+                val page = m4uPages[m4u] ?: continue
+                for ((qualityHeading, hosts) in page.qualities) {
+                    if (!seenQualities.add(qualityHeading.lowercase())) continue
+                    if (hosts.isEmpty()) continue
+                    files.add(M4uFile(qualityLabel(qualityHeading), hosts))
+                }
             }
         }
 
@@ -323,41 +423,13 @@ class Movies4uProvider : MainAPI() {
         }
     }
 
-    /** quality + size label of a download section heading */
-    private fun sectionLabel(heading: String): String {
+    /** compact label from an m4ulinks quality heading: "480p [650MB]" -> "480p 650MB" */
+    private fun qualityLabel(heading: String): String {
         val quality = Regex("""(?i)(2160p|1080p|720p|576p|480p|360p)""").find(heading)?.value
-            ?: if (Regex("""(?i)\b4K\b""").containsMatchIn(heading)) "2160p" else ""
+            ?: if (Regex("""(?i)\b4K\b""").containsMatchIn(heading)) "2160p" else null
         val size = Regex("""\[([^\]]+)\]""").findAll(heading).lastOrNull()?.groupValues?.get(1)?.trim()
-        return listOfNotNull(quality.ifBlank { null }, size).joinToString(" ")
+        return listOfNotNull(quality, size).joinToString(" ")
     }
-
-    /**
-     * The m4ulinks page of one section: heading -> host links map.
-     * Movie pages: "480p [650MB]" -> [hubcloud/drive, gdflix/file].
-     */
-    private suspend fun m4ulinksHosts(m4uUrl: String): List<String>? {
-        val doc = runCatching { app.get(m4uUrl, headers = headers, referer = "$mainUrl/").document }
-            .getOrNull() ?: return null
-        // movie pages: every host anchor under the quality h5 headings;
-        // the quality text is not needed, the heading label already has it
-        val hosts = mutableListOf<String>()
-        for (a in doc.select("div.download-links-div a[href]")) {
-            val href = a.attr("abs:href").ifBlank { a.attr("href") }
-            if (!href.startsWith("http")) continue
-            if (TARGET_HOST.containsMatchIn(href)) hosts.add(href)
-        }
-        if (hosts.isEmpty()) {
-            for (a in doc.select("a[href]")) {
-                val href = a.attr("abs:href").ifBlank { a.attr("href") }
-                if (!href.startsWith("http")) continue
-                if (TARGET_HOST.containsMatchIn(href)) hosts.add(href)
-            }
-        }
-        return hosts.distinct()
-    }
-
-    /** variant hint for the label: Multi Audio vs Hindi-only etc. is already in the heading */
-    private fun hostVariant(hosts: List<String>): String = ""
 
     // ---------------- Series ----------------
 
@@ -370,40 +442,35 @@ class Movies4uProvider : MainAPI() {
         plot: String?,
         poster: String?,
         watchUrl: String?,
-        sections: List<Pair<String, List<String>>>
+        recs: List<SearchResponse>,
+        sections: List<Pair<String, List<String>>>,
+        m4uPages: Map<String, M4uPage>
     ): LoadResponse {
         // files per (season, episode)
         val files = LinkedHashMap<Pair<Int, Int>, MutableList<M4uFile>>()
         var fallbackSeason = seasonOf(title) ?: 1
 
         for ((heading, links) in sections) {
-            val season = seasonOf(heading) ?: fallbackSeason
+            val season = seasonOf(heading) ?: seasonOf(title) ?: fallbackSeason
             fallbackSeason = season
             val label = sectionLabel(heading)
             for (m4u in links) {
-                val doc = runCatching {
-                    app.get(m4u, headers = headers, referer = "$mainUrl/").document
-                }.getOrNull() ?: continue
-
-                // per-episode page: every h5 "-:Episodes: N:-" heading holds
-                // one episode's host buttons in its .downloads-btns-div sibling
-                val epHeadings = doc.select("div.download-links-div > h5").mapNotNull { h ->
-                    val ep = episodeOf(h.text())
-                    if (ep == null) null else h to ep
-                }
-
-                if (epHeadings.isEmpty()) {
-                    // season zip pack page (quality headings, no episode
-                    // split) - the files are .zip packs -> skipped
-                    continue
-                }
-
-                for ((h, ep) in epHeadings) {
-                    val hosts = episodeHosts(h)
+                val page = m4uPages[m4u] ?: continue
+                for ((ep, hosts) in page.episodes) {
                     if (hosts.isEmpty()) continue
                     files.getOrPut(season to ep) { mutableListOf() }
                         .add(M4uFile("$label · Ep $ep", hosts, season, ep))
                 }
+            }
+        }
+
+        // per-episode watch-online urls from the series iframe: the PA player
+        // embed /e/<slug> resolves an episode via /e/<slug>/s-XX/ep-YY
+        if (watchUrl != null) {
+            val base = watchUrl.trimEnd('/')
+            files.keys.forEach { (s, e) ->
+                val epUrl = "$base/s-%02d/ep-%02d".format(s, e)
+                files.getValue(s to e).add(M4uFile("Watch Online", listOf(epUrl), s, e))
             }
         }
 
@@ -432,17 +499,57 @@ class Movies4uProvider : MainAPI() {
             this.year = art.year ?: year
             this.plot = art.overview ?: plot
             this.score = score
+            this.recommendations = recs
             this.contentRating = art.certification
         }
     }
 
-    /** hosts of one "-:Episodes: N:-" heading on an m4ulinks page */
-    private fun episodeHosts(h: Element): List<String> {
+    /** quality + size label of a series download section heading */
+    private fun sectionLabel(heading: String): String {
+        val quality = Regex("""(?i)(2160p|1080p|720p|576p|480p|360p)""").find(heading)?.value
+            ?: if (Regex("""(?i)\b4K\b""").containsMatchIn(heading)) "2160p" else null
+        val size = Regex("""\[([^\]]+)\]""").findAll(heading).lastOrNull()?.groupValues?.get(1)?.trim()
+        return listOfNotNull(quality, size).joinToString(" ")
+    }
+
+    /**
+     * Fetch and parse one m4ulinks middle page.
+     * Episode pages: "-:Episodes: N:-" (h5) headings each with one episode's
+     * host buttons. Quality pages: "480p [650MB]" (h4) headings each with one
+     * quality's host buttons - the h4 form is also what a season zip pack
+     * page uses, so hosts pointing at .zip packs stay inside `qualities` and
+     * are simply never consumed by loadSeries.
+     */
+    private suspend fun fetchM4uPage(m4uUrl: String): M4uPage {
+        val doc = runCatching {
+            app.get(m4uUrl, headers = headers, referer = "$mainUrl/").document
+        }.getOrNull() ?: return M4uPage()
+
+        val episodes = LinkedHashMap<Int, List<String>>()
+        for (h in doc.select("div.download-links-div > h5")) {
+            val ep = episodeOf(h.text()) ?: continue
+            val hosts = siblingHosts(h, "h5")
+            if (hosts.isNotEmpty()) episodes[ep] = hosts
+        }
+        if (episodes.isNotEmpty()) return M4uPage(episodes = episodes)
+
+        val qualities = mutableListOf<Pair<String, List<String>>>()
+        for (h in doc.select("div.download-links-div > h4")) {
+            val text = h.text().trim()
+            if (text.isBlank()) continue
+            val hosts = siblingHosts(h, "h4")
+            if (hosts.isNotEmpty()) qualities.add(text to hosts)
+        }
+        return M4uPage(qualities = qualities)
+    }
+
+    /** host links inside the .downloads-btns-div sibling(s) of a heading */
+    private fun siblingHosts(h: Element, stopTag: String): List<String> {
         val hosts = mutableListOf<String>()
         var container: Element? = h.nextElementSibling()
         var guard = 0
         while (container != null && guard++ < 3) {
-            if (container.tagName() == "h5") break
+            if (container.tagName() == stopTag) break
             for (a in container.select("a[href]")) {
                 val href = a.attr("abs:href").ifBlank { a.attr("href") }
                 if (!href.startsWith("http")) continue
@@ -624,7 +731,12 @@ object Tmdb {
     )
 
     private fun norm(s: String?): String? =
-        s?.trim()?.replace(Regex("\\s+"), " ")?.lowercase()
+        s?.trim()
+            ?.replace(Regex("\\s+"), " ")
+            // smart quotes -> plain (site titles carry ’, TMDB has ')
+            ?.replace('\u2019', '\'')
+            ?.replace('\u2018', '\'')
+            ?.lowercase()
 
     private fun TmdbSearchItem.year(): Int? =
         (releaseDate ?: firstAirDate)?.take(4)?.toIntOrNull()
@@ -636,10 +748,14 @@ object Tmdb {
 
     /** Clean a site title for the TMDB query only. The app title stays untouched. */
     fun searchTitle(siteTitle: String): String {
-        // "Name (2026) WEB-DL ..." / "Name (Season 1) ..." -> "Name"
+        // the provider hands over the display title ("Name (2026) Season 1"
+        // or "Name (Season 1-2)"); strip the year, the season chunk and the
+        // bracket groups, then cut at quality / source markers
         var t = siteTitle
         Regex("""^(.*?)\s*\((?:\d{4}|Season[^)]*)\)""", RegexOption.IGNORE_CASE)
             .find(t)?.let { t = it.groupValues[1] }
+        // "Name (2026) Season 1" -> also drop a trailing season chunk
+        t = t.replace(Regex("""\s*Season\s*\d+(?:\s*[-–]\s*\d+)?\s*$""", RegexOption.IGNORE_CASE), " ")
         // drop (...) and [...] groups
         t = t.replace(Regex("""\([^)]*\)|\[[^\]]*\]"""), " ")
         // cut at every quality / source marker
@@ -651,6 +767,8 @@ object Tmdb {
         }
         // cut after a pipe and trim separators
         t = t.substringBefore("|")
+        // smart quotes -> plain apostrophe (site titles use ’, TMDB uses ')
+        t = t.replace('\u2019', '\'').replace('\u2018', '\'')
         return t.replace(Regex("\\s+"), " ").trim(' ', '.', ':', '-', '–', '—', '|').trim()
             .ifBlank { siteTitle.substringBefore("|").trim() }
     }
