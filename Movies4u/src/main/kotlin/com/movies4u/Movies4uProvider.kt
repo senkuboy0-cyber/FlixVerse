@@ -57,6 +57,7 @@ class Movies4uProvider : MainAPI() {
         "category/bengali/" to "Bangla",
         "category/bollywood-movies/" to "Bollywood",
         "category/hollywood-movies/" to "Hollywood",
+        "category/south-hindi-movies/" to "South Hindi Movies",
         "category/hindi-dubbed-movies/" to "Hindi Dubbed",
         "category/drama/" to "Drama",
         "category/comedy/" to "Comedy",
@@ -87,14 +88,15 @@ class Movies4uProvider : MainAPI() {
          *  "Taqdeer (2020) Season 1 Complete Hoichoi Original WEB Series ..." -> "Taqdeer (2020) Season 1"
          *  "Girls Hostel (Season 1) Hindi Complete Netflix WEB Series ..."    -> "Girls Hostel (Season 1)"
          *  "Ramayana: ... (2026) WEB-DL [Hindi + Multi Audio] Full Movie ..." -> "Ramayana: ... (2026)"
-         *  "[18+] Game of Thrones (Season 1-8) ..."                           -> "Game of Thrones (Season 1-8)"
+         *  "[18+] Game of Thrones (Season 1-8) ..."                           -> "[18+] Game of Thrones (Season 1-8)"
+         *  "[18+] Skyscraper (1996) UNRATED BluRay ..."                       -> "[18+] Skyscraper (1996)"
          *
          * A "Season N(-M)" right after the year (or the bracketed "(Season
-         * N)" form) is kept - otherwise the season would be invisible.
+         * N)" form) is kept - otherwise the season would be invisible. The
+         * "[18+]" tag is part of the title and always kept.
          */
         fun displayTitle(rawTitle: String): String {
-            var t = rawTitle.trim()
-            t = Regex("""^\s*\[18\+\]\s*""").replace(t, "")
+            val t = rawTitle.trim()
 
             // "Name (YYYY) Season N ...": keep name + year + season chunk
             Regex("""^(.*?)\s*\((\d{4})\)\s*(.*)$""").find(t)?.let { m ->
@@ -116,7 +118,7 @@ class Movies4uProvider : MainAPI() {
             for (marker in listOf(
                 "WEB-DL", "WEBRip", "HDTC", "HDCam", "CAMRip", "HDRip", "BluRay", "DVDRip",
                 "2160p", "1080p", "720p", "480p", "Full Movie", "Complete", "Dual Audio",
-                "Multi Audio", "K-Drama"
+                "Multi Audio", "K-Drama", "UNRATED"
             )) {
                 val i = Regex(Regex.escape(marker), RegexOption.IGNORE_CASE).find(cut)
                 if (i != null && i.range.first >= 2) cut = cut.substring(0, i.range.first)
@@ -258,7 +260,8 @@ class Movies4uProvider : MainAPI() {
         val doc = app.get(url, headers = headers).document
         val rawTitle = doc.selectFirst("h1")?.text()?.trim()?.ifBlank { null }
             ?: doc.selectFirst("title")?.text()?.substringBefore(" - ")?.trim().orEmpty()
-        val title = displayTitle(rawTitle)
+        // the site's own clean title when present, else the cleaned h1
+        val title = infoBlockTitle(doc) ?: displayTitle(rawTitle)
 
         val year = Regex("""\((\d{4})\)""").find(rawTitle)?.groupValues?.get(1)?.toIntOrNull()
             ?: infoBlockYear(doc)
@@ -296,14 +299,12 @@ class Movies4uProvider : MainAPI() {
         val sections = downloadSections(doc)
 
         // fetch every unique m4ulinks page once (several headings can share
-        // one page) and parse it into either episode entries or quality blocks
+        // one page) and parse it into either episode entries or quality
+        // blocks; all pages in parallel so a 6-quality series loads fast
+        val uniqueLinks = sections.flatMap { it.second }.distinct()
         val m4uPages = HashMap<String, M4uPage>()
-        sections.forEach { (_, links) ->
-            links.forEach { m4u ->
-                if (!m4uPages.containsKey(m4u)) {
-                    m4uPages[m4u] = fetchM4uPage(m4u)
-                }
-            }
+        uniqueLinks.amap { m4u -> m4u to fetchM4uPage(m4u) }.forEach { (k, v) ->
+            m4uPages[k] = v
         }
 
         val hasEpisodes = m4uPages.values.any { it.episodes.isNotEmpty() }
@@ -338,11 +339,35 @@ class Movies4uProvider : MainAPI() {
     }
 
     /** "Released Year: 2026" from the info block (series pages). */
+    /** "Released Year: 2017" from the Movie/Series Info block. */
     private fun infoBlockYear(doc: Document): Int? {
         val info = doc.selectFirst("h2:containsOwn(Movie/Series Info)")?.nextElementSibling()
             ?: return null
         return Regex("""Released Year\s*:\s*(\d{4})""", RegexOption.IGNORE_CASE)
             .find(info.text())?.groupValues?.get(1)?.toIntOrNull()
+    }
+
+    /**
+     * The site's own clean title from the Movie/Series Info block:
+     * "Series Name: Ragini MMS Returns" / "Movie Name: Malena" /
+     * "Full Name: A Suitable Boy" (plus "Season: 1-2" when present).
+     * Shown as-is on the details page when available; displayTitle of the
+     * h1 stays the fallback.
+     */
+    private fun infoBlockTitle(doc: Document): String? {
+        val info = doc.selectFirst("h2:containsOwn(Movie/Series Info)")?.nextElementSibling()
+            ?: return null
+        val text = info.html()
+        val name = Regex(
+            """(?:Series Name|Movie Name|Full Name)\s*:\s*([^<]*)""",
+            RegexOption.IGNORE_CASE
+        ).find(text)?.groupValues?.get(1)?.trim()?.trim(' ', '-')
+            ?.takeIf { it.length >= 2 } ?: return null
+        val season = Regex("""Season\s*:\s*([^<]*)""", RegexOption.IGNORE_CASE)
+            .find(text)?.groupValues?.get(1)?.trim()
+        // keep the [18+] tag of the h1 when the site title has one
+        val tag = if (Regex("""^\s*\[18\+\]""").containsMatchIn(doc.selectFirst("h1")?.text().orEmpty())) "[18+] " else ""
+        return "$tag$name${season?.let { " (Season $it)" } ?: ""}"
     }
 
     /**
@@ -748,10 +773,13 @@ object Tmdb {
 
     /** Clean a site title for the TMDB query only. The app title stays untouched. */
     fun searchTitle(siteTitle: String): String {
+        var t = siteTitle.trim()
+        // "[18+] Name ..." -> "Name ..." (the tag is display-only, TMDB has
+        // no such prefix)
+        t = Regex("""^\s*\[18\+\]\s*""").replace(t, "")
         // the provider hands over the display title ("Name (2026) Season 1"
         // or "Name (Season 1-2)"); strip the year, the season chunk and the
         // bracket groups, then cut at quality / source markers
-        var t = siteTitle
         Regex("""^(.*?)\s*\((?:\d{4}|Season[^)]*)\)""", RegexOption.IGNORE_CASE)
             .find(t)?.let { t = it.groupValues[1] }
         // "Name (2026) Season 1" -> also drop a trailing season chunk
@@ -782,23 +810,25 @@ object Tmdb {
         year: Int?,
         isMovie: Boolean
     ): TmdbArtwork {
-        val kind = if (isMovie) "movie" else "tv"
         return try {
+            // resolveId returns the tmdb id together with the kind it was
+            // found under - a single-file "series" post (shown as a movie)
+            // can resolve as a tv show on TMDB and vice versa
             val id = resolveId(tmdbId, imdbId, siteTitle, year, isMovie)
                 ?: return TmdbArtwork()
             // details + images in one call; the appended images carry every
             // language so the backdrop/logo priority below stays unchanged
             val details = getJson<TmdbDetailsResponse>(
-                "$API/$kind/$id?api_key=$KEY&append_to_response=images,release_dates,content_ratings"
+                "$API/${id.second}/${id.first}?api_key=$KEY&append_to_response=images,release_dates,content_ratings"
             )
             TmdbArtwork(
-                id,
+                id.first,
                 pickImage(details.images?.backdrops, nullsFirst = true),
                 pickImage(details.images?.logos, nullsFirst = false),
                 details.posterPath?.takeIf { it.isNotBlank() }?.let { "$IMG$it" },
                 details.overview?.trim()?.takeIf { it.isNotBlank() },
                 (details.releaseDate ?: details.firstAirDate)?.take(4)?.toIntOrNull(),
-                certification(details, isMovie)
+                certification(details, id.second == "movie")
             )
         } catch (_: Exception) {
             TmdbArtwork()
@@ -846,32 +876,50 @@ object Tmdb {
         }
     }
 
-    /** tmdb id when known, else /find by imdb id, else the title search. */
+    /**
+     * tmdb id + the kind it was found under ("movie" / "tv"), else null.
+     * Order: known tmdb id -> /find by imdb id (both kinds) -> title search
+     * (preferred kind, then the other kind - a single-file "series" post is
+     * shown as a movie but TMDB may only know it as a tv show).
+     */
     private suspend fun resolveId(
         tmdbId: Int?,
         imdbId: String?,
         siteTitle: String,
         year: Int?,
         isMovie: Boolean
-    ): Int? = tmdbId ?: findByImdb(imdbId, isMovie) ?: searchId(siteTitle, year, isMovie)
+    ): Pair<Int, String>? {
+        tmdbId?.let { return it to if (isMovie) "movie" else "tv" }
+        findByImdb(imdbId, isMovie)?.let { return it }
+        searchId(siteTitle, year, isMovie)?.let { return it }
+        return searchId(siteTitle, year, !isMovie)
+    }
 
     /** /find/<imdbId>?external_source=imdb_id -> first movie/tv result id. */
-    private suspend fun findByImdb(imdbId: String?, isMovie: Boolean): Int? {
+    private suspend fun findByImdb(imdbId: String?, isMovie: Boolean): Pair<Int, String>? {
         if (imdbId.isNullOrBlank()) return null
         return try {
             val tree = mapper.readTree(
                 app.get("$API/find/$imdbId?api_key=$KEY&external_source=imdb_id").text
             )
-            val key = if (isMovie) "movie_results" else "tv_results"
-            val arr = tree.get(key) ?: return null
-            (0 until arr.size()).mapNotNull { arr.get(it)?.get("id")?.asInt() }.firstOrNull()
+            val preferred = if (isMovie) "movie_results" else "tv_results"
+            val other = if (isMovie) "tv_results" else "movie_results"
+            val kind = if (isMovie) "movie" else "tv"
+            val otherKind = if (isMovie) "tv" else "movie"
+            for ((key, k) in listOf(preferred to kind, other to otherKind)) {
+                val id = tree.get(key)
+                    ?.takeIf { it.isArray }
+                    ?.get(0)?.get("id")?.asInt()
+                if (id != null) return id to k
+            }
+            null
         } catch (_: Exception) {
             null
         }
     }
 
     /** Title search with the spec rules (year first, exact name, year ladder). */
-    private suspend fun searchId(siteTitle: String, year: Int?, isMovie: Boolean): Int? {
+    private suspend fun searchId(siteTitle: String, year: Int?, isMovie: Boolean): Pair<Int, String>? {
         val kind = if (isMovie) "movie" else "tv"
         val title = searchTitle(siteTitle)
         if (title.isBlank()) return null
@@ -888,10 +936,11 @@ object Tmdb {
             .ifEmpty { results("") }
         if (exact.isEmpty()) return null
 
-        return year?.let { y ->
+        val id = year?.let { y ->
             exact.firstOrNull { it.year() == y }?.id
                 ?: exact.firstOrNull { (it.year() ?: 0).let { r -> kotlin.math.abs(r - y) <= 1 } }?.id
         } ?: exact.singleOrNull()?.id
+        return id?.let { it to kind }
     }
 
     /** language priority: backdrop null->en->hi->bn->any, logo en->null->hi->bn->any; never svg */
