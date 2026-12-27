@@ -320,26 +320,6 @@
         "fileHash": "sha256-1b0bb083bd27d6f5e0a48998b1da1a88d878497790863aa8e9aade3279bcea47"
     },
     {
-        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/StoryTv.cs3",
-        "status": 1,
-        "version": 2,
-        "name": "StoryTv",
-        "internalName": "StoryTv",
-        "authors": [
-            "senkuboy0-cyber"
-        ],
-        "description": "Story TV short dramas and vertical series provider",
-        "fileSize": 70188,
-        "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
-        "language": "hi",
-        "tvTypes": [
-            "TvSeries"
-        ],
-        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/StoryTv/icon.png",
-        "apiVersion": 1,
-        "fileHash": "sha256-8eec9e3988069634f7f5413f02a9496dc0edadece347bf7d5c004d662acbf048"
-    },
-    {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/ZXCStream.cs3",
         "status": 1,
         "version": 4,
