@@ -1471,7 +1471,7 @@ open class FilepressBase : ExtractorApi() {
             var fileName: String? = null
             runCatching {
                 fileName = Regex("""<h1[^>]*>([^<]{5,200})</h1>""")
-                    .find(app.get(verifyUrl, timeout = 60).text)?.groupValues?.get(1).trim()
+                    .find(app.get(verifyUrl, timeout = 60).text)?.groupValues?.get(1)?.trim()
             }
 
             WebViewResolver(
