@@ -12,6 +12,7 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.loadExtractor
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import org.jsoup.parser.Parser
 import java.net.URLEncoder
 
 /** One downloadable entry on a Movies4u page (a movie quality or one episode in one quality). */
@@ -70,8 +71,8 @@ class Movies4uProvider : MainAPI() {
 
         /** hosts a download/watch button can point at that this extension can play */
         private val TARGET_HOST = Regex(
-            """(?i)(hubcloud\.|gdflix|drivebot|gofile\.io|playdrive\.vip|fuckingfast\.net""" +
-                """|transfer\.it|pixeldrain|vcloud\.my)"""
+            """(?i)(hubcloud\.|hubdrive\.|gdflix|gdlink\.|filebee\.|filepress\.|drivebot|gofile\.io""" +
+                """|playdrive\.vip|fuckingfast\.net|transfer\.it|pixeldrain|vcloud\.my|fastxyz)"""
         )
 
         private val headers = SITE_UA
@@ -339,10 +340,17 @@ class Movies4uProvider : MainAPI() {
     }
 
     /** "Released Year: 2026" from the info block (series pages). */
+    /**
+     * The <p> after the "Movie/Series Info" heading. The phrase lives in a
+     * child <span> of the h2, so the selector must be :contains (searches
+     * descendants) - :containsOwn (own text only) never matches this site.
+     */
+    private fun infoBlockElement(doc: Document): Element? =
+        doc.selectFirst("h2:contains(Movie/Series Info)")?.nextElementSibling()
+
     /** "Released Year: 2017" from the Movie/Series Info block. */
     private fun infoBlockYear(doc: Document): Int? {
-        val info = doc.selectFirst("h2:containsOwn(Movie/Series Info)")?.nextElementSibling()
-            ?: return null
+        val info = infoBlockElement(doc) ?: return null
         return Regex("""Released Year\s*:\s*(\d{4})""", RegexOption.IGNORE_CASE)
             .find(info.text())?.groupValues?.get(1)?.toIntOrNull()
     }
@@ -352,19 +360,24 @@ class Movies4uProvider : MainAPI() {
      * "Series Name: Ragini MMS Returns" / "Movie Name: Malena" /
      * "Full Name: A Suitable Boy" (plus "Season: 1-2" when present).
      * Shown as-is on the details page when available; displayTitle of the
-     * h1 stays the fallback.
+     * h1 stays the fallback. Fields sit on their own <br> line and may
+     * carry html entities, so lines are split and unescaped first.
      */
     private fun infoBlockTitle(doc: Document): String? {
-        val info = doc.selectFirst("h2:containsOwn(Movie/Series Info)")?.nextElementSibling()
-            ?: return null
-        val text = info.html()
-        val name = Regex(
-            """(?:Series Name|Movie Name|Full Name)\s*:\s*([^<]*)""",
-            RegexOption.IGNORE_CASE
-        ).find(text)?.groupValues?.get(1)?.trim()?.trim(' ', '-')
-            ?.takeIf { it.length >= 2 } ?: return null
-        val season = Regex("""Season\s*:\s*([^<]*)""", RegexOption.IGNORE_CASE)
-            .find(text)?.groupValues?.get(1)?.trim()
+        val info = infoBlockElement(doc) ?: return null
+        val lines = info.html()
+            .replace(Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE), "\n")
+            .split('\n')
+            .map { Parser.unescapeEntities(it.replace(Regex("""<[^>]+>"""), " "), false).trim() }
+        val name = lines.firstNotNullOfOrNull { line ->
+            Regex("""^(?:Series Name|Movie Name|Full Name)\s*:\s*(.+)$""", RegexOption.IGNORE_CASE)
+                .find(line)?.groupValues?.get(1)?.trim()?.trim(' ', '-')
+                ?.takeIf { it.length >= 2 }
+        } ?: return null
+        val season = lines.firstNotNullOfOrNull { line ->
+            Regex("""^Season\s*:\s*(.+)$""", RegexOption.IGNORE_CASE)
+                .find(line)?.groupValues?.get(1)?.trim()
+        }
         // keep the [18+] tag of the h1 when the site title has one
         val tag = if (Regex("""^\s*\[18\+\]""").containsMatchIn(doc.selectFirst("h1")?.text().orEmpty())) "[18+] " else ""
         return "$tag$name${season?.let { " (Season $it)" } ?: ""}"

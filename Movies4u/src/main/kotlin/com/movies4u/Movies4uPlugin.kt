@@ -14,10 +14,14 @@ class Movies4uPlugin : Plugin() {
         // mainUrl prefix routes every domain of that family through
         // loadExtractor.
         registerExtractorAPI(HubCloud())       // hubcloud.* drive + box pages
+        registerExtractorAPI(HubDrive())       // hubdrive.* file pages (instant download)
         registerExtractorAPI(VCloud())         // vcloud.my (old hubcloud front)
         registerExtractorAPI(Gdflix())         // gdflix.* file pages (cflare/cloud flow)
+        registerExtractorAPI(GdLink())         // gdlink.dev (same GDFlix engine)
         registerExtractorAPI(DriveBot())       // drivebot.* mirrors (GDFlix drivebot button)
         registerExtractorAPI(GoFile())         // gofile.io (HubCloud box button)
+        registerExtractorAPI(FileBeeBase())    // filebee.* (Filepress SPA platform)
+        registerExtractorAPI(Fastxyz())        // fastxyz.in (MediaFire front)
 
         // Watch-online iframe (PA player family, seal-protected stream)
         registerExtractorAPI(PlayDrive())      // playdrive.vip watch pages

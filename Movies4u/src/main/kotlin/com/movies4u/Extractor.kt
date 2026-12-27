@@ -6,12 +6,14 @@ import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.lagradost.cloudstream3.USER_AGENT
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.network.CloudflareKiller
+import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.ExtractorApi
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import kotlinx.coroutines.delay
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
@@ -1014,6 +1016,13 @@ open class GdflixBase : ExtractorApi() {
 
 class Gdflix : GdflixBase()
 
+// gdlink.dev serves the GDFlix page engine (same "FAST CLOUD / QUICK DL" +
+// DRIVEBOT buttons, same footer); it only fronts a different domain
+class GdLink : GdflixBase() {
+    override var name = "GdLink"
+    override var mainUrl = "gdlink"
+}
+
 // ─────────────────────────────────────────────────────────────
 // DriveBot  (drivebot.sbs/download?id=<b64>&do=<b64> - the
 // "DRIVEBOT [50MB/S]" button of GDFlix pages)
@@ -1067,3 +1076,504 @@ open class DriveBot : ExtractorApi() {
 }
 
 class DriveBotHandle : DriveBot()
+
+// ─────────────────────────────────────────────────────────────
+// HubDrive  (hubdrive.blog/file/<id> - a download button host on
+// the m4ulinks pages, ported from the HDHub4u extension)
+//
+// POST /ajax.php?ajax=direct-download {id} answers a /dl/ landing
+// page; its "Download Here" / "Try Instant" buttons (workers.dev
+// GDrive mirrors, r2.dev, data.gd) are the playable files. When
+// the instant download cannot be generated, the HubCloud drive/box
+// the page links still carries the file, so it is dispatched to
+// the HubCloud extractor as a fallback.
+// ─────────────────────────────────────────────────────────────
+
+open class HubDrive : ExtractorApi() {
+    override var name = "HubDrive"
+    override var mainUrl = "hubdrive"
+    override val requiresReferer = false
+
+    override suspend fun getUrl(
+        url: String,
+        referer: String?,
+        subtitleCallback: (com.lagradost.cloudstream3.SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        try {
+            val page = app.get(url, headers = SITE_UA)
+            val downId = page.document.selectFirst("#down-id")?.text()?.trim()
+            val emitted = hubDriveInstant(page.url, downId, callback)
+            // the site itself says on failure: "Please try [Hubcloud Server]" -
+            // when the instant download cannot be generated, resolve the
+            // HubCloud drive/box the page links (its servers still carry the file)
+            if (!emitted) {
+                val inner = page.document.select("a[href]").mapNotNull { a ->
+                    a.attr("abs:href").ifBlank { a.attr("href") }
+                }.firstOrNull { Regex("""(?i)hubcloud\.[a-z]+/(?:drive|box)/""").containsMatchIn(it) }
+                if (inner != null) runCatching {
+                    loadExtractor(inner, url, subtitleCallback, callback)
+                }
+            }
+        } catch (_: Exception) {
+            // nothing emitted
+        }
+    }
+
+    /** local utc offset in the site's format, e.g. "+6.00" / "-5.30" */
+    private fun tzHeader(): String {
+        val minutes = java.util.TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60000
+        val sign = if (minutes < 0) "-" else "+"
+        val abs = kotlin.math.abs(minutes)
+        return "$sign${abs / 60}." + "%02d".format(abs % 60)
+    }
+
+    /**
+     * The instant-download flow. Returns true when at least one link was
+     * emitted (the caller then skips the HubCloud fallback).
+     */
+    private suspend fun hubDriveInstant(
+        fileUrl: String,
+        downId: String?,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val id = downId?.takeIf { it.isNotBlank() }
+            ?: Regex("/file/([A-Za-z0-9]+)").find(fileUrl)?.groupValues?.get(1)
+            ?: return false
+        val res = app.post(
+            "${getBaseUrl(fileUrl)}/ajax.php?ajax=direct-download",
+            headers = SITE_UA + mapOf(
+                "X-Requested-With" to "XMLHttpRequest",
+                "X-Tz" to tzHeader(),
+                "Referer" to fileUrl
+            ),
+            data = mapOf("id" to id)
+        )
+        val obj = runCatching { JSONObject(res.text) }.getOrNull() ?: return false
+        if (obj.optString("code") != "200") return false
+
+        val seenUrls = HashSet<String>()
+
+        // 1) /dl/ landing page -> Download Here / Try Instant Start
+        val dlPath = obj.optString("file")
+        if (dlPath.isNotBlank()) runCatching {
+            // the /dl/ url carries the file name in b64 (?n=...) - zip packs are not playable.
+            // URLDecoder turns base64 '+' into space, so restore it before decoding.
+            val fileName = Regex("[?&]n=([^&]+)").find(dlPath)?.groupValues?.get(1)
+                ?.let {
+                    runCatching { b64d(URLDecoder.decode(it, "UTF-8").replace(" ", "+")) }.getOrNull()
+                }
+            val isZip = fileName?.lowercase()?.endsWith(".zip") == true
+            if (!isZip) {
+                val dlDoc = app.get(
+                    getBaseUrl(fileUrl) + dlPath,
+                    headers = SITE_UA,
+                    referer = fileUrl
+                ).document
+                for (a in dlDoc.select("a[href]")) {
+                    val h = a.attr("abs:href").ifBlank { a.attr("href") }
+                    if (!h.startsWith("http") || h.contains("hubdrive.blog")) continue
+                    val text = a.text().trim()
+                    val isDlButton = text.startsWith("Download Here", true) ||
+                        text.startsWith("Try Instant", true)
+                    val isKnownHost = h.contains("workers.dev", true) ||
+                        h.contains(".r2.dev", true) ||
+                        h.contains("r2.cloudflarestorage.com", true) ||
+                        h.contains("data.gd", true)
+                    if (!isDlButton && !isKnownHost) continue
+                    // GDrive mirrors (workers.dev) show the server name only,
+                    // Cloudstream renders the quality; the others carry the format
+                    val isGDrive = h.contains("workers.dev", true)
+                    val server = if (isGDrive) "HubDrive GDrive" else "HubDrive"
+                    Emit.link(
+                        server,
+                        fileName ?: "",
+                        h,
+                        null,
+                        seenUrls,
+                        callback,
+                        label = if (isGDrive) null else formatLabel(fileName ?: "")
+                    )
+                }
+            }
+        }
+
+        // 2) legacy fallback: data.gd direct http file (signed R2 / data.gd)
+        val gd = obj.optJSONObject("data")?.optString("gd").orEmpty()
+        if (gd.startsWith("http") && !gd.contains("googleusercontent") && !gd.contains("drive.google")) {
+            val fn = obj.optJSONObject("data")?.optString("n").orEmpty()
+            Emit.link("HubDrive", fn, gd, null, seenUrls, callback, label = formatLabel(fn))
+        }
+        return seenUrls.isNotEmpty()
+    }
+}
+
+// ─────────────────────────────────────────────────────────────
+// Filepress / FileBee  (filebee.xyz -top -live, filepress.*)
+//
+// The biggest m4ulinks button family (~31k buttons) runs the
+// Filepress SPA platform, ported from the MovieDokan extension.
+// Every action is a JSON API gated by the server; Cloudflare
+// guards the domain, so the first page request runs through
+// CloudflareKiller (the clearance cookies stay in the shared
+// cookie jar for the follow-up api calls).
+// ─────────────────────────────────────────────────────────────
+
+open class FilepressBase : ExtractorApi() {
+    override var name = "Filepress"
+    override var mainUrl = "filepress"
+    override val requiresReferer = false
+
+    companion object {
+        // the platform's SPA refuses anything that is not a 24 char id
+        private val FILE_ID_REGEX = Regex("""([0-9a-fA-F]{24})""")
+        private val MEDIA_EXT = Regex(
+            """\.(mkv|mp4|avi|webm|m4v|ts|m3u8)(\?[^"'\s<>]*)?$""",
+            RegexOption.IGNORE_CASE
+        )
+    }
+
+    /** page + api headers for one deployment */
+    private fun apiHeaders(base: String, fileId: String): Map<String, String> = mapOf(
+        "Accept" to "application/json, text/plain, */*",
+        "Origin" to base,
+        "Referer" to "$base/file/$fileId"
+    )
+
+    private suspend fun emit(
+        label: String,
+        link: String,
+        fileName: String?,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        callback.invoke(
+            newExtractorLink(label, label, link, ExtractorLinkType.VIDEO) {
+                this.quality = getIndexQuality(fileName ?: link)
+            }
+        )
+    }
+
+    override suspend fun getUrl(
+        url: String,
+        referer: String?,
+        subtitleCallback: (com.lagradost.cloudstream3.SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        try {
+            val fileId = FILE_ID_REGEX.find(url)?.groupValues?.get(1) ?: return
+            var base = getBaseUrl(url)
+
+            // first contact must clear Cloudflare; the cookie jar keeps the
+            // clearance for the follow-up api calls
+            val cf = CloudflareKiller()
+            runCatching {
+                val res = app.get(url, referer = referer, interceptor = cf, timeout = 60)
+                res.url.takeIf { it.startsWith("http") }?.let { base = getBaseUrl(it) }
+            }.getOrNull() ?: runCatching {
+                app.get(url, referer = referer, timeout = 60)
+            }
+
+            val headers = apiHeaders(base, fileId)
+
+            // file name for the quality tag
+            var fileName: String? = null
+            runCatching {
+                val details = app.get("$base/api/file/get/$fileId", headers = headers, timeout = 60)
+                    .parsedSafe<Map<String, Any?>>()
+                val data = details?.get("data") as? Map<*, *>
+                fileName = ((data?.get("name") ?: data?.get("fileName")) as? String)
+                    ?.takeIf { it.isNotBlank() }
+            }
+
+            var emitted = false
+
+            // 1) watch online - strictly server-gated: sources only exist when
+            //    the server prepared the watch stream, otherwise nothing is emitted
+            runCatching {
+                val details = app.get("$base/file/video/$fileId/", headers = headers, timeout = 60)
+                    .parsedSafe<Map<String, Any?>>()
+                if (details?.get("status") == true) {
+                    val data = details["data"] as? Map<*, *>
+                    val name = (data?.get("name") as? String)?.takeIf { it.isNotBlank() } ?: fileName
+                    val sources = data?.get("thirdPartyDetails") as? List<*> ?: emptyList<Any>()
+                    val seen = mutableSetOf<String>()
+                    for (i in 0 until minOf(4, sources.size)) {
+                        val source = sources[i] as? Map<*, *> ?: continue
+                        val link = resolveWatchSource(base, fileId, i, source, headers) ?: continue
+                        if (seen.add(link)) {
+                            emit("Filepress [Online]", link, name, callback)
+                            emitted = true
+                        }
+                    }
+                }
+            }
+
+            // 2) fast download (gpixelFastDownload) - two-stage job with
+            //    polling: stage 1 POST /api/file/downlaod/ -> 24 hex job id
+            //    (or a running job); stage 2 POST /api/file/downlaod2/ -> the
+            //    direct link once the server-side copy finished. A single
+            //    immediate call usually lands mid-job, hence the retry loops.
+            runCatching {
+                var jobId: String? = null
+
+                for (attempt in 0 until 5) {
+                    val init = app.post(
+                        "$base/api/file/downlaod/",
+                        headers = headers,
+                        json = mapOf("id" to fileId, "method" to "gpixelFastDownload", "captchaValue" to ""),
+                        timeout = 60
+                    ).parsedSafe<Map<String, Any?>>()
+
+                    // a hard refusal ("err":"FAST_UNAVAILABLE" / "DOWNLOAD_FAILED")
+                    // will never change, do not spin on it
+                    if (init?.get("err") != null) break
+
+                    val data = init?.takeIf { it["status"] == true }?.get("data")
+                    if (data is String) {
+                        if (data.startsWith("http")) {
+                            emit("Filepress", data, fileName, callback)
+                            return
+                        }
+                        if (data.matches(Regex("^[0-9a-f]{24}$"))) {
+                            jobId = data
+                            break
+                        }
+                        break // unexpected answer -> do not spin on it
+                    }
+                    // data can also be a pending object ({"status":"pending",
+                    // "progress":0}); keep polling, the server-side copy
+                    // usually finishes within a few tries
+                    delay(4000)
+                }
+
+                // only abandon the fast-download block here - a bare return
+                // would skip the dotFlix / telegram methods below, the only
+                // ones that work for many files
+                val job = jobId ?: return@runCatching
+
+                for (attempt in 0 until 8) {
+                    val result = app.post(
+                        "$base/api/file/downlaod2/",
+                        headers = headers,
+                        json = mapOf("id" to job, "method" to "gpixelFastDownload", "captchaValue" to ""),
+                        timeout = 60
+                    ).parsedSafe<Map<String, Any?>>()
+
+                    val link = result?.takeIf { it["status"] == true }
+                        ?.let { it["data"] as? String }
+                        ?.takeIf { it.startsWith("http") }
+
+                    if (link != null) {
+                        emit("Filepress", link, fileName, callback)
+                        return
+                    }
+                    delay(5000)
+                }
+            }
+
+            // 3) remaining methods - the server answers "Method Not Found" /
+            //    status:false when the file does not have them
+            for (method in listOf("dotFlixDownlaod", "telegramDownload")) {
+                if (emitted && method == "telegramDownload") continue
+                val response = runCatching {
+                    app.post(
+                        "$base/api/file/downlaod/",
+                        headers = headers,
+                        json = mapOf("id" to fileId, "method" to method, "captchaValue" to ""),
+                        timeout = 60
+                    ).parsedSafe<Map<String, Any?>>()
+                }.getOrNull() ?: continue
+
+                if (response["status"] != true) continue
+                val link = (response["data"] as? String)?.takeIf { it.startsWith("http") } ?: continue
+
+                when {
+                    // dotFlixDownlaod -> https://new3.dotflix.shop/share/<code> (Turnstile page)
+                    link.contains("dotflix", true) -> {
+                        val resolved = resolveDotflix(link)
+                        if (resolved != null) {
+                            emit("Filepress", resolved.first, resolved.second ?: fileName, callback)
+                            return
+                        }
+                    }
+                    // telegramDownload -> https://tgfiles.space?start=<token> (cloudflare)
+                    link.contains("tgfiles", true) -> {
+                        val resolved = resolveThroughWebView(link, "https://$base/")
+                        if (resolved != null) {
+                            emit("Filepress", resolved, fileName, callback)
+                            return
+                        }
+                    }
+                    // any other method that hands out a direct link
+                    else -> {
+                        emit("Filepress", link, fileName, callback)
+                        return
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // nothing emitted
+        }
+    }
+
+    /**
+     * One watch source. FASTCDN / RCLOUD entries with a file code stream
+     * through the telegram-backed CDN; every other type goes through the
+     * per-index API.
+     */
+    private suspend fun resolveWatchSource(
+        base: String,
+        fileId: String,
+        index: Int,
+        source: Map<*, *>,
+        headers: Map<String, String>
+    ): String? {
+        val type = source["type"] as? String
+        val filecode = (source["filecode"] ?: source["fileCode"]) as? String
+
+        if ((type == "FASTCDN" || type == "RCLOUD") && !filecode.isNullOrBlank() && filecode.length > 5) {
+            if (filecode.startsWith("http")) return filecode
+        }
+
+        runCatching {
+            val res = app.get("$base/file/video/$index/$fileId", headers = headers, timeout = 60)
+                .parsedSafe<Map<String, Any?>>()
+            if (res?.get("status") == true) {
+                val link = (res["data"] as? Map<*, *>)?.get("url") as? String
+                if (link != null && link.startsWith("http")) return link
+            }
+        }
+
+        runCatching {
+            val res = app.get("$base/file/video/fastCDN/$fileId", headers = headers, timeout = 60)
+                .parsedSafe<Map<String, Any?>>()
+            val code = (res?.get("data") as? Map<*, *>)?.get("fileCode") as? String
+            if (!code.isNullOrBlank() && code.length > 5) return "https://bhdrive.xyz/$code"
+        }
+
+        return null
+    }
+
+    /**
+     * dotFlixDownlaod returns https://new3.dotflix.shop/share/<code>. The
+     * share page needs a Cloudflare Turnstile verification before POST
+     * /api/extract-download returns the real downloadUrl, so the page is run
+     * in a WebView and its session cookie is reused for the API call.
+     */
+    private suspend fun resolveDotflix(shareUrl: String): Pair<String, String?>? {
+        return try {
+            val sharingCode = shareUrl.trimEnd('/').substringAfterLast('/')
+
+            val shareHtml = app.get(shareUrl, interceptor = CloudflareKiller(), timeout = 60).text
+            val verifyUrl = Regex("""https://[a-z0-9.-]*dotflix\.[a-z.]+/share/[A-Za-z0-9]{4,16}\b""")
+                .findAll(shareHtml).map { it.value }.firstOrNull { it != shareUrl } ?: return null
+
+            var fileName: String? = null
+            runCatching {
+                fileName = Regex("""<h1[^>]*>([^<]{5,200})</h1>""")
+                    .find(app.get(verifyUrl, timeout = 60).text)?.groupValues?.get(1).trim()
+            }
+
+            WebViewResolver(
+                interceptUrl = Regex("""api/extract-download"""),
+                useOkhttp = false,
+                timeout = 30_000L
+            ).resolveUsingWebView(verifyUrl, referer = shareUrl)
+
+            val verifyHost = URI(verifyUrl).host
+            var cookie: String? = null
+            var attempts = 0
+            while (cookie.isNullOrBlank() && attempts < 12) {
+                delay(500)
+                cookie = runCatching {
+                    android.webkit.CookieManager.getInstance().getCookie("https://$verifyHost/")
+                }.getOrNull()
+                attempts++
+            }
+
+            val headers = mutableMapOf(
+                "Accept" to "application/json, text/plain, */*",
+                "Origin" to "https://$verifyHost",
+                "Referer" to shareUrl
+            )
+            cookie?.takeIf { it.isNotBlank() }?.let { headers["Cookie"] = it }
+            WebViewResolver.webViewUserAgent?.let { headers["User-Agent"] = it }
+
+            val result = app.post(
+                "https://$verifyHost/api/extract-download",
+                headers = headers,
+                json = mapOf("sharingCode" to sharingCode),
+                timeout = 60
+            ).parsedSafe<Map<String, Any?>>()
+
+            if (result?.get("success") == true) {
+                (result["downloadUrl"] as? String)?.takeIf { it.startsWith("http") }?.let { it to fileName }
+            } else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** let a WebView pass the protection and capture the first media request */
+    private suspend fun resolveThroughWebView(pageUrl: String, referer: String?): String? {
+        return try {
+            val (fixed, extras) = WebViewResolver(
+                interceptUrl = MEDIA_EXT,
+                useOkhttp = false,
+                timeout = 45_000L
+            ).resolveUsingWebView(pageUrl, referer = referer)
+            (fixed?.url?.toString() ?: extras.firstOrNull()?.url?.toString())
+                ?.takeIf { it.startsWith("http") }
+        } catch (_: Exception) {
+            null
+        }
+    }
+}
+
+// FileBee runs the same SPA platform; one open base per family is all the
+// plugin registers - loadExtractor routes every domain of the family here
+// (startsWith on bare domains, fuzzy>80 on subdomain mirrors).
+open class FileBeeBase : FilepressBase() {
+    override var name = "FileBee"
+    override var mainUrl = "filebee"
+}
+
+// ─────────────────────────────────────────────────────────────
+// Fastxyz  (fastxyz.in/file.php?id=<b64>)
+//
+// "A Simple Drive Downloading Site" fronting MediaFire: the page
+// carries a tokenized link (wwa.fastxyz.in/files/downloadmf/
+// file_id_token.php?fid=<same b64>) whose answer is a MediaFire
+// page; its first download###.mediafire.com href is the file.
+// ─────────────────────────────────────────────────────────────
+
+open class Fastxyz : ExtractorApi() {
+    override var name = "Fastxyz"
+    override var mainUrl = "fastxyz"
+    override val requiresReferer = false
+
+    override suspend fun getUrl(
+        url: String,
+        referer: String?,
+        subtitleCallback: (com.lagradost.cloudstream3.SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        try {
+            val base = getBaseUrl(url)
+            val page = app.get(url, headers = SITE_UA, referer = referer, timeout = 30)
+            // tokenized MediaFire hop on the mirror subdomain
+            val token = Regex("""href="([^"]*file_id_token\.php\?fid=[^"]+)"""")
+                .find(page.text)?.groupValues?.get(1) ?: return
+            val tokenUrl = if (token.startsWith("http")) token else "$base/${token.trimStart('/')}"
+            val mf = app.get(tokenUrl, headers = SITE_UA, referer = page.url, timeout = 60)
+            // MediaFire page -> first direct download host href
+            val direct = Regex("""href="(https?://download[\w.-]+/[^"]+)"""")
+                .find(mf.text)?.groupValues?.get(1) ?: return
+            val fileName = Regex("""<title>([^<]*)</title>""", RegexOption.IGNORE_CASE)
+                .find(mf.text)?.groupValues?.get(1)?.trim().orEmpty()
+            Emit.link(name, fileName, direct, mf.url, HashSet(), callback)
+        } catch (_: Exception) {
+            // nothing emitted
+        }
+    }
+}
