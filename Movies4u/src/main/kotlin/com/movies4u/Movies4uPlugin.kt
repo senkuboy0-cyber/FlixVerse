@@ -23,7 +23,10 @@ class Movies4uPlugin : Plugin() {
         registerExtractorAPI(FileBeeBase())    // filebee.* (Filepress SPA platform)
         registerExtractorAPI(Fastxyz())        // fastxyz.in (MediaFire front)
 
-        // Watch-online iframe (PA player family, seal-protected stream)
+        // Watch-online iframe (PA player family, seal-protected stream) and
+        // the newer jwplayer watch host
         registerExtractorAPI(PlayDrive())      // playdrive.vip watch pages
+        registerExtractorAPI(Play4u())         // play4u.org (same PA player family)
+        registerExtractorAPI(M4uPlay())        // m4uplay.quest watch pages (VidHide-style player)
     }
 }

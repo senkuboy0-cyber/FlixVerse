@@ -72,7 +72,7 @@ class Movies4uProvider : MainAPI() {
         /** hosts a download/watch button can point at that this extension can play */
         private val TARGET_HOST = Regex(
             """(?i)(hubcloud\.|hubdrive\.|gdflix|gdlink\.|filebee\.|filepress\.|drivebot|gofile\.io""" +
-                """|playdrive\.vip|fuckingfast\.net|transfer\.it|pixeldrain|vcloud\.my|fastxyz)"""
+                """|playdrive\.vip|play4u\.org|m4uplay|fuckingfast\.net|transfer\.it|pixeldrain|vcloud\.my|fastxyz)"""
         )
 
         private val headers = SITE_UA
@@ -280,9 +280,15 @@ class Movies4uProvider : MainAPI() {
 
         val poster = upscalePoster(doc.selectFirst("meta[property=og:image]")?.attr("content")?.ifBlank { null })
 
-        // watch-online iframe (playdrive.vip) - one embed covers the whole
-        // series; per-episode urls are built from it in loadSeries
+        // watch-online iframe - one embed covers the whole series; per-episode
+        // urls are built from it in loadSeries. playdrive.vip (the PA player)
+        // is preferred because it carries exact metadata; the m4uplay.quest
+        // button (the newer "Watch Online" host, jwplayer-based) and any
+        // other watch iframe in the .watch-links-div button row are the
+        // fallback when a post has no playdrive embed.
         val watchUrl = doc.selectFirst("iframe[src*=playdrive]")?.attr("abs:src")
+            ?: doc.selectFirst("div.watch-links-div a[href*=m4uplay]")?.attr("abs:href")
+            ?: doc.selectFirst("div.watch-links-div iframe")?.attr("abs:src")
 
         // the PA player embed carries exact metadata (imdb/tmdb ids, real
         // show title, artwork); it beats guessing from the site title
@@ -591,12 +597,25 @@ class Movies4uProvider : MainAPI() {
             for (a in container.select("a[href]")) {
                 val href = a.attr("abs:href").ifBlank { a.attr("href") }
                 if (!href.startsWith("http")) continue
-                if (TARGET_HOST.containsMatchIn(href)) hosts.add(href)
+                // our own extractors first; every other http button falls
+                // through to loadExtractor, which routes it to whichever
+                // built-in Cloudstream extractor knows the host
+                if (TARGET_HOST.containsMatchIn(href)) {
+                    hosts.add(href)
+                } else if (!BUTTON_JUNK.containsMatchIn(href)) {
+                    hosts.add(href)
+                }
             }
             container = container.nextElementSibling()
         }
         return hosts.distinct()
     }
+
+    /** buttons that are never video sources (site nav, telegram, ads) */
+    private val BUTTON_JUNK = Regex(
+        """(?i)(t\.me|telegram|winexch|rockybhai|tinyurl|movies4u\.|m4ulinks\.xyz""" +
+            """|gmpg\.org|youtube\.com|youtu\.be|imdb\.com|facebook|twitter|whatsapp)"""
+    )
 
     // ---------------- Links ----------------
 
@@ -607,6 +626,12 @@ class Movies4uProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val files = parseJson<List<M4uFile>>(data)
+        // every link already runs through loadExtractor: an url handled by
+        // this plugin's own extractors resolves there, and any OTHER host
+        // (a download server or watch iframe we have no extractor for) is
+        // automatically handed to the extractor Cloudstream itself ships
+        // with (its built-in list covers the common file/video hosts), so
+        // nothing is dropped just because this plugin does not know it.
         files.amap { f ->
             f.links.forEach { link ->
                 runCatching { loadExtractor(link, mainUrl, subtitleCallback, callback) }

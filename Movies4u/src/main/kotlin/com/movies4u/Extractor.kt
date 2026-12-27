@@ -434,6 +434,12 @@ open class PlayDrive : ExtractorApi() {
     }
 }
 
+/** play4u.org watch pages (same PA player family as playdrive.vip). */
+open class Play4u : PlayDrive() {
+    override var name = "Play4u"
+    override var mainUrl = "play4u.org"
+}
+
 // ─────────────────────────────────────────────────────────────
 // HubCloud  (hubcloud.mov /drive/<id> and /box/<id>)
 //
@@ -630,7 +636,14 @@ open class HubCloud : ExtractorApi() {
         val u = Regex("[?&]u=([^&]+)").find(href)?.groupValues?.get(1) ?: return
         val real = runCatching { b64d(URLDecoder.decode(u, "UTF-8")) }.getOrNull() ?: return
         if (!real.startsWith("http") || real.contains("googleusercontent")) return
-        Emit.link("Watch", "", real, null, seenUrls, callback)
+        // the play4u wrapper plays this url directly. It is usually the SAME
+        // signed R2 link as the FSL download button, which is emitted first -
+        // so the normal seenUrls dedupe would swallow the Watch source
+        // entirely and the user would see no watch-online entry. Emit around
+        // the local set (the process-wide Emit.seen still applies).
+        if (!Emit.seen(real)) {
+            Emit.link("Watch", "", real, null, HashSet(), callback)
+        }
     }
 
     /** T3: hubcloud /drive/t3dl.php?id= answers 302 with a signed R2 url. */
@@ -1546,7 +1559,6 @@ open class FileBeeBase : FilepressBase() {
 // file_id_token.php?fid=<same b64>) whose answer is a MediaFire
 // page; its first download###.mediafire.com href is the file.
 // ─────────────────────────────────────────────────────────────
-
 open class Fastxyz : ExtractorApi() {
     override var name = "Fastxyz"
     override var mainUrl = "fastxyz"
@@ -1575,5 +1587,97 @@ open class Fastxyz : ExtractorApi() {
         } catch (_: Exception) {
             // nothing emitted
         }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────
+// M4uPlay  (m4uplay.quest/file/<code> - the "Watch Online"
+// button host of Movies4u posts; same VidHide-family player
+// as morencius.com embeds)
+//
+// The page bootstraps jwplayer through Dean Edwards' eval
+// packer. Unpacked, the config holds a `links` object with
+// hls2 (dramiyos-cdn master.m3u8 + token query) and hls3
+// (cloudvexario master.txt) sources - tried in the site's own
+// priority order hls4 > hls3 > hls2 - plus a captions track
+// (acek-cdn <code>_eng.vtt); the /dl?op=get_slides storyboard
+// and the logo are skipped (kind != captions).
+// ─────────────────────────────────────────────────────────────
+
+open class M4uPlay : ExtractorApi() {
+    override var name = "M4uPlay"
+    override var mainUrl = "m4uplay"
+    override val requiresReferer = false
+
+    override suspend fun getUrl(
+        url: String,
+        referer: String?,
+        subtitleCallback: (com.lagradost.cloudstream3.SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        try {
+            val page = app.get(url, headers = SITE_UA, referer = referer, timeout = 30)
+            val config = unpackEval(page.text) ?: return
+
+            // video: the site's own priority order hls4 > hls3 > hls2
+            val link = Regex("""["']hls4["']\s*:\s*["']([^"']+)["']""").find(config)?.groupValues?.get(1)
+                ?: Regex("""["']hls3["']\s*:\s*["']([^"']+)["']""").find(config)?.groupValues?.get(1)
+                ?: Regex("""["']hls2["']\s*:\s*["']([^"']+)["']""").find(config)?.groupValues?.get(1)
+                ?: return
+            callback.invoke(
+                newExtractorLink(name, name, link, ExtractorLinkType.M3U8) {
+                    this.referer = "${getBaseUrl(url)}/"
+                    this.quality = Qualities.Unknown.value
+                }
+            )
+
+            // subtitles: caption tracks of the jwplayer config (kind:"captions");
+            // the get_slides storyboard and the logo do not carry that kind
+            Regex("""\{file:"([^"]+)",label:"([^"]*)",kind:"captions"\}""")
+                .findAll(config).forEach { m ->
+                    val file = m.groupValues[1]
+                    val label = m.groupValues[2].ifBlank { "English" }
+                    if (file.startsWith("http")) {
+                        runCatching {
+                            subtitleCallback(com.lagradost.cloudstream3.newSubtitleFile(label, file))
+                        }
+                    }
+                }
+        } catch (_: Exception) {
+            // nothing emitted
+        }
+    }
+
+    /**
+     * Dean Edwards' packer: eval(function(p,a,c,k,e,d){...}('payload',a,c,'k1|k2...'.split('|')))
+     * Returns the unpacked javascript, or null when the page has no packed
+     * script and no plain jwplayer setup.
+     */
+    private fun unpackEval(html: String): String? {
+        // packed form
+        Regex(
+            """eval\(function\(p,a,c,k,e,d\)\{.*?\}\('(.*?)',(\d+),(\d+),'(.*?)'\.split\('\|'\)\)\)""",
+            RegexOption.DOT_MATCHES_ALL
+        ).find(html)?.let { m ->
+            val payload = m.groupValues[1].replace("\\'", "'")
+            val radix = m.groupValues[2].toIntOrNull() ?: return null
+            val dict = m.groupValues[4].split('|')
+            fun token(n: Int): String {
+                var v = n
+                val chars = "0123456789abcdefghijklmnopqrstuvwxyz"
+                var s = ""
+                while (v > 0) { s = chars[v % radix] + s; v /= radix }
+                return s.ifEmpty { "0" }
+            }
+            var out = payload
+            for (i in dict.indices) {
+                if (dict[i].isNotEmpty()) {
+                    out = Regex("""\b${Regex.escape(token(i))}\b""").replace(out, dict[i])
+                }
+            }
+            return out
+        }
+        // plain form
+        return html.takeIf { it.contains("jwplayer(") && it.contains("setup(") }
     }
 }
