@@ -9,6 +9,9 @@ import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.AppUtils.parseJson
 import com.lagradost.cloudstream3.utils.AppUtils.toJson
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
 
@@ -808,17 +811,34 @@ class HDHub4uProvider : MainAPI() {
         // episode-aware file routes the 4K page per-episode (only that
         // episode's items resolve); a movie file resolves every quality.
         val fourkFiles = files.filter { f -> f.links.any { Resolver4K.is4k(it) } }
-        val restLinks = files.flatMap { it.links }.filterNot { Resolver4K.is4k(it) }
-        if (restLinks.isNotEmpty()) HubResolver.resolveAll(restLinks.distinct(), mainUrl, subtitleCallback, callback)
-        fourkFiles.forEach { f ->
-            val fourkLinks = f.links.filter { Resolver4K.is4k(it) }.distinct()
-            fourkLinks.forEach { link ->
-                runCatching {
-                    if (f.episode != null) {
-                        // series: only the played episode's items resolve
-                        Resolver4K.resolveSeriesEpisode(link, f.episode, subtitleCallback, callback)
-                    } else {
-                        Resolver4K.resolveMovie(link, subtitleCallback, callback)
+        val restLinks = files.flatMap { it.links }.filterNot { Resolver4K.is4k(it) }.distinct()
+
+        // shared gate: HubResolver opens it on the FIRST watch/iframe video
+        // or subtitle url (or when every watch chain ends, or when the
+        // priority window expires - whichever comes first)
+        val watchFired = CompletableDeferred<Unit>()
+        val downloadGate = CompletableDeferred<Unit>()
+        coroutineScope {
+            // buttons -> targets -> extractors: watch/iframe sources dispatch
+            // immediately, download sources arm behind the gate
+            launch {
+                HubResolver.resolveAll(restLinks, mainUrl, subtitleCallback, callback, watchFired, downloadGate)
+            }
+            // 4K resolves TOGETHER with the downloads, never after everything
+            // else; every 4K file and every link works at the same time
+            launch {
+                downloadGate.await()
+                fourkFiles.amap { f ->
+                    val ep = f.episode
+                    f.links.filter { Resolver4K.is4k(it) }.distinct().amap { link ->
+                        runCatching {
+                            if (ep != null) {
+                                // series: only the played episode's items resolve
+                                Resolver4K.resolveSeriesEpisode(link, ep, subtitleCallback, callback)
+                            } else {
+                                Resolver4K.resolveMovie(link, subtitleCallback, callback)
+                            }
+                        }
                     }
                 }
             }

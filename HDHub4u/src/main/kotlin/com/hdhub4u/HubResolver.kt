@@ -6,9 +6,12 @@ import com.lagradost.cloudstream3.amap
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.loadExtractor
-import kotlinx.coroutines.async
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.net.URLEncoder
 
 /**
@@ -30,27 +33,45 @@ import java.net.URLEncoder
  *   - a button with only a HubDrive url also yields the HubCloud drive/box
  *     inside it
  *   - when a directly-found HubCloud url equals the HubCloud url found inside
- *     a HubDrive page, the DIRECT HubCloud url is used (resolved once) and the
- *     inner one is not dispatched again; HubDrive still yields its own direct
- *     video urls through its extractor
+ *     a HubDrive page, the target resolves once (seenKeys) and HubDrive
+ *     still yields its own direct video urls through its extractor
  *   - all targets are keyed by their drive/box/file id, so mirror TLDs of the
  *     same file resolve only once
  *
- * Ordering + speed (spec):
- *   - watch/iframe sources resolve FIRST, download sources after
- *   - every phase runs its requests in parallel
+ * Ordering + speed (streaming pipeline, NO phase barriers):
+ *   - every button (greenmotors / hblinks / direct) expands on its own from
+ *     t=0; the targets a button finds are dispatched the moment they exist,
+ *     so a slow button never delays the fast ones, and iframe extraction
+ *     runs WHILE the other buttons are still decoding
+ *   - watch/iframe targets dispatch immediately: their video and subtitle
+ *     urls are the first links Cloudstream receives
+ *   - download targets arm behind a gate that opens on the FIRST watch
+ *     video/subtitle url, when every watch chain has ended without emitting,
+ *     or after WATCH_PRIORITY_WINDOW_MS - whichever comes first. Once open
+ *     the gate stays open (latch): every download, and the provider's 4K
+ *     files, run fully in parallel from that moment while still-running
+ *     watch chains keep running. Nothing is cancelled or re-ordered.
  */
 object HubResolver {
     val ua = mapOf(
         "User-Agent" to "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
     )
 
-    /** stream players (iframes): resolve before the download hosts */
+    /** stream players (iframes): their video/subtitle urls go out first */
     private val WATCH_HOST = Regex(
         """(?i)(hdplay4u\.tv|playdrive\.vip|play4u\.org|hdstream4u\.com|hubstream\.art""" +
             """|upns\.live|turboembed\.com|vidaraa\.cc|ogbnequ\.store|streamtape""" +
             """|multicloudlinks\..*/watch/)"""
     )
+
+    /**
+     * Hard cap on how long download targets (and the provider's 4K files)
+     * wait for the first watch/iframe video or subtitle url. The gate
+     * normally opens in 1-4s (first watch link); this window only matters
+     * when every watch host is slow or hanging. Lower it to start downloads
+     * sooner, raise it for a stricter watch-first ordering.
+     */
+    private const val WATCH_PRIORITY_WINDOW_MS = 10_000L
 
     private fun b64(s: String): String {
         val clean = s.trim().replace("-", "+").replace("_", "/")
@@ -158,59 +179,107 @@ object HubResolver {
 
     /**
      * Resolves every link of one movie/episode with the dedup rules and
-     * dispatches the final targets to the registered extractors:
-     * watch/iframe sources first (in parallel), then the download hosts
-     * (in parallel).
+     * dispatches the final targets to the registered extractors as a
+     * streaming pipeline (see the object doc above).
+     *
+     * [watchFired] / [downloadGate] are a pair (pass both or neither): the
+     * first video or subtitle url out of any watch source completes
+     * [watchFired], which opens [downloadGate] together with the window
+     * releaser inside. Download targets suspend on the gate; without a gate
+     * every target dispatches immediately (plain parallel mode).
      */
     suspend fun resolveAll(
         links: List<String>,
         mainUrl: String,
         subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit
+        callback: (ExtractorLink) -> Unit,
+        watchFired: CompletableDeferred<Unit>? = null,
+        downloadGate: CompletableDeferred<Unit>? = null
     ) = coroutineScope {
-        // 1) expand every button in parallel
-        val expanded = links.distinct().amap { link ->
-            runCatching { targets(link, mainUrl) }.getOrDefault(emptyList())
-        }.flatten().distinct()
-
-        // 2) split by family
-        val directClouds = expanded.filter { Regex("""(?i)hubcloud\.""").containsMatchIn(it) }
-        val hubDrives = expanded.filter { Regex("""(?i)hubdrive\.""").containsMatchIn(it) }
-        val others = expanded.filterNot { it in directClouds || it in hubDrives }
-
-        // 3) HubDrive pages contribute their inner HubCloud (drive or box)
-        //    unless the very same drive/box is already a direct target (then
-        //    the direct url is used and the inner one is not dispatched again)
-        val directKeys = directClouds.map { targetKey(it) }.toSet()
-        val innerClouds = hubDrives.amap { drive ->
-            runCatching { hubDriveInnerCloud(drive) }.getOrNull()
-                ?.takeIf { targetKey(it) !in directKeys }
-        }.filterNotNull().distinctBy { targetKey(it) }
-
-        // 4) dispatch in two strictly ordered phases:
-        //    a) watch/iframe sources run in parallel but are AWAITED fully, so
-        //       their video urls and subtitle urls reach Cloudstream first
-        //    b) then every download url works at the same time (parallel)
-        val watchTargets = (others + innerClouds + hubDrives)
-            .filter { WATCH_HOST.containsMatchIn(it) }
-        val downloadTargets = (others + directClouds + innerClouds + hubDrives)
-            .filterNot { it in watchTargets }
-
+        val root = this
         val seenKeys: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
-        suspend fun dispatch(target: String) {
+
+        suspend fun dispatch(target: String, isWatch: Boolean) {
             if (!seenKeys.add(targetKey(target))) return
+            // the first video or subtitle url out of a watch source opens the
+            // download gate (complete is idempotent, later calls are no-ops)
+            val cb: (ExtractorLink) -> Unit =
+                if (isWatch) ({ link -> watchFired?.complete(Unit); callback(link) }) else callback
+            val scb: (SubtitleFile) -> Unit =
+                if (isWatch) ({ sub -> watchFired?.complete(Unit); subtitleCallback(sub) }) else subtitleCallback
             runCatching {
                 // multicloudlinks hands out per-file subdomains (new3., viking.,
                 // pixeldra., ...) that no loadExtractor prefix can match, so the
                 // page url is resolved by the extractor class directly
                 if (Regex("""(?i)multicloudlinks\.""").containsMatchIn(target)) {
-                    Multicloudlinks().getUrl(target, "$mainUrl/", subtitleCallback, callback)
+                    Multicloudlinks().getUrl(target, "$mainUrl/", scb, cb)
                 } else {
-                    loadExtractor(target, "$mainUrl/", subtitleCallback, callback)
+                    loadExtractor(target, "$mainUrl/", scb, cb)
                 }
             }
         }
-        watchTargets.map { target -> async { dispatch(target) } }.awaitAll()
-        downloadTargets.map { target -> async { dispatch(target) } }.awaitAll()
+
+        // deadline releaser: the first watch url is the normal way out; the
+        // window is only the hard cap so one slow/hanging watch host can
+        // never freeze the downloads behind the gate
+        if (downloadGate != null) {
+            launch {
+                withTimeoutOrNull(WATCH_PRIORITY_WINDOW_MS) { watchFired?.await() }
+                downloadGate.complete(Unit)
+            }
+        }
+
+        // one coroutine per button, all started at once: each expands and
+        // dispatches ITS targets the moment they exist, while the other
+        // buttons are still fetching/decoding their greenmotors pages
+        val buttonJobs: List<Job> = links.distinct().map { link ->
+            launch {
+                val expanded = runCatching { targets(link, mainUrl) }.getOrDefault(emptyList())
+                val (watchTargets, downloadTargets) = expanded.partition { WATCH_HOST.containsMatchIn(it) }
+
+                // watch/iframe sources leave immediately (children of this
+                // button, so the button only ends when its watch chains end)
+                watchTargets.forEach { target -> launch { dispatch(target, isWatch = true) } }
+
+                // download sources arm behind the gate; they are launched on
+                // the ROOT scope so they never keep the button (and through it
+                // the all-buttons-done releaser below) alive - that would be
+                // a gate <-> button deadlock
+                downloadTargets.forEach { target ->
+                    root.launch {
+                        downloadGate?.await() // null gate = dispatch now
+                        dispatch(target, isWatch = false)
+                    }
+                }
+
+                // HubDrive pages contribute their inner HubCloud (drive or
+                // box) unless the very same drive/box is already a direct
+                // target of this button (seenKeys still dedups across
+                // buttons); the hubdrive targets themselves already left above
+                val hubDrives = downloadTargets.filter { Regex("""(?i)hubdrive\.""").containsMatchIn(it) }
+                val directCloudKeys = downloadTargets.filter { Regex("""(?i)hubcloud\.""").containsMatchIn(it) }
+                    .map { targetKey(it) }.toSet()
+                hubDrives.amap { drive ->
+                    runCatching { hubDriveInnerCloud(drive) }.getOrNull()
+                        ?.takeIf { targetKey(it) !in directCloudKeys }
+                }.filterNotNull().distinctBy { targetKey(it) }.forEach { inner ->
+                    root.launch {
+                        downloadGate?.await()
+                        dispatch(inner, isWatch = false)
+                    }
+                }
+            }
+        }
+
+        // every button expanded and every watch chain finished without a
+        // single video url -> nothing is left to wait for: open the gate
+        // (button jobs end only after their watch children, so this covers
+        // both "no watch target existed" and "all watch chains failed")
+        if (downloadGate != null) {
+            launch {
+                buttonJobs.awaitAll()
+                downloadGate.complete(Unit)
+            }
+        }
     }
 }
