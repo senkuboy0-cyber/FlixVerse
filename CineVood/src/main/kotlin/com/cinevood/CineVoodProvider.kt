@@ -60,23 +60,33 @@ class CineVoodProvider : MainAPI() {
     // ───────────────────────── fetch with the Cloudflare retry ─────────────────────────
 
     /**
-     * The Cloudflare wall is intermittent: the first plain GET sometimes
-     * answers a challenge page. A cookie + referer retry clears it; the
-     * CloudflareKiller interceptor is the last resort.
+     * The Cloudflare wall is intermittent: the first plain GET usually passes
+     * with the shared cookies; a challenge answer goes through CloudflareKiller
+     * (its clearance cookie lands in the shared cookie jar, so later requests
+     * pass without solving again).
+     *
+     * No custom User-Agent header here on purpose: Cloudflare ties the
+     * clearance cookie to the user agent it was issued for, and the solver
+     * WebView uses the app default UA - overriding it would re-trigger the
+     * slow WebView solve on every single page load.
      */
     private suspend fun get(url: String, referer: String? = null): org.jsoup.nodes.Document {
-        val headers = mapOf(
-            "User-Agent" to "Mozilla/5.0 (Android 13; Mobile; rv:162.0) Gecko/162.0 Firefox/162.0",
-            "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language" to "en-US,en;q=0.9,bn-BD;q=0.8"
-        ) + (referer?.let { mapOf("Referer" to it) } ?: emptyMap())
-
-        val first = app.get(url, headers = headers)
-        if (first.isSuccessful && !first.text.contains("Just a moment")) {
+        val headers = referer?.let { mapOf("Referer" to it) } ?: emptyMap()
+        val first = runCatching { app.get(url, headers = headers) }.getOrNull()
+        if (first != null && first.isSuccessful && !first.text.contains("Just a moment")) {
             return first.document
         }
-        val cf = CloudflareKiller()
-        return app.get(url, headers = headers, interceptor = cf, referer = referer).document
+        return app.get(url, headers = headers, interceptor = CloudflareKiller(), referer = referer).document
+    }
+
+    /** the same retry for JSON endpoints (the search proxy) */
+    private suspend fun getText(url: String, referer: String? = null): String {
+        val headers = referer?.let { mapOf("Referer" to it) } ?: emptyMap()
+        val first = runCatching { app.get(url, headers = headers) }.getOrNull()
+        if (first != null && first.isSuccessful && !first.text.contains("Just a moment")) {
+            return first.text
+        }
+        return app.get(url, headers = headers, interceptor = CloudflareKiller(), referer = referer).text
     }
 
     // ───────────────────────── Home / Search ─────────────────────────
@@ -93,12 +103,44 @@ class CineVoodProvider : MainAPI() {
         return newHomePageResponse(HomePageList(request.name, items), hasMore)
     }
 
+    /**
+     * The site's search runs on a separate JSON proxy (search.php, the api
+     * behind its own search page) - WordPress' ?s= query is dead here (the
+     * CDN answers the blog index for it), so it must never be used.
+     * Answer shape: {found: N, hits: [{document: {post_title, permalink,
+     * post_thumbnail}}]} with 18 hits per page.
+     */
     override suspend fun search(query: String, page: Int): SearchResponseList {
         val q = java.net.URLEncoder.encode(query, "UTF-8")
-        val url = if (page <= 1) "$mainUrl/?s=$q" else "$mainUrl/page/$page/?s=$q"
-        val doc = get(url, referer = "$mainUrl/")
-        val items = doc.select("article.latestPost").mapNotNull { it.toSearch() }.distinctBy { it.url }
-        val hasMore = items.isNotEmpty() && doc.select("nav.pagination a.next.page-numbers").any()
+        val pageNum = page.coerceAtLeast(1)
+        val text = getText("$mainUrl/search.php?q=$q&page=$pageNum", referer = "$mainUrl/search.html")
+
+        val items = mutableListOf<SearchResponse>()
+        val root = runCatching { org.json.JSONObject(text) }.getOrNull()
+        val hits = root?.optJSONArray("hits")
+        if (hits != null) {
+            for (i in 0 until hits.length()) {
+                val doc = hits.optJSONObject(i)?.optJSONObject("document") ?: continue
+                val path = doc.optString("permalink").trim().takeIf { it.isNotBlank() } ?: continue
+                val href = if (path.startsWith("http")) path
+                else "$mainUrl${if (path.startsWith("/")) path else "/$path"}"
+                val title = doc.optString("post_title").trim().ifBlank { path }
+                val poster = doc.optString("post_thumbnail").trim().takeIf { it.startsWith("http") }
+                items.add(
+                    if (isSeriesUrl(href)) {
+                        newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
+                            this.posterUrl = poster
+                        }
+                    } else {
+                        newMovieSearchResponse(title, href, TvType.Movie) {
+                            this.posterUrl = poster
+                        }
+                    }
+                )
+            }
+        }
+        val found = root?.optLong("found", 0L) ?: 0L
+        val hasMore = found > pageNum.toLong() * 18
         return newSearchResponseList(items, hasMore)
     }
 

@@ -2,6 +2,7 @@ package com.cinevood
 
 import android.util.Base64
 import com.lagradost.cloudstream3.SubtitleFile
+import com.lagradost.cloudstream3.USER_AGENT
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.network.WebViewResolver
@@ -86,10 +87,12 @@ internal fun b64d(s: String): String {
     return String(Base64.decode(padded, Base64.DEFAULT), Charsets.UTF_8)
 }
 
-/** the browser user agent the site's own pages send */
-internal val SITE_UA = mapOf(
-    "User-Agent" to "Mozilla/5.0 (Android 13; Mobile; rv:162.0) Gecko/162.0 Firefox/162.0"
-)
+/**
+ * The app default user agent - never a custom one: Cloudflare ties the
+ * clearance cookie to the user agent CloudflareKiller's WebView solves with,
+ * so every other user agent re-triggers the slow challenge on each request.
+ */
+internal val SITE_UA = mapOf("User-Agent" to USER_AGENT)
 
 /** media file endings captured by the WebView resolvers below */
 internal val MEDIA_EXT = Regex(
