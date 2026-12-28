@@ -42,6 +42,27 @@
         "fileHash": "sha256-1774857ed6764f990a67b2f8ac11da08361fd92c95a408e9aea29c93c42a86ce"
     },
     {
+        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/CineVood.cs3",
+        "status": 1,
+        "version": 1,
+        "name": "CineVood",
+        "internalName": "CineVood",
+        "authors": [
+            "senkuboy0-cyber"
+        ],
+        "description": "CineVood Movies and Series (all qualities, TMDB artwork + episode info)",
+        "fileSize": 130964,
+        "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
+        "language": "hi",
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/CineVood/icon.png",
+        "apiVersion": 1,
+        "fileHash": "sha256-29dd174629053c324f09dea140e3bd6cd892c3154b0aefc8728c0e84f6cbf93d"
+    },
+    {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/Einthusan.cs3",
         "status": 1,
         "version": 3,
