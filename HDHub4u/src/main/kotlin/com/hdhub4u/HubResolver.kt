@@ -8,8 +8,8 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.loadExtractor
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.net.URLEncoder
@@ -277,7 +277,7 @@ object HubResolver {
         // both "no watch target existed" and "all watch chains failed")
         if (downloadGate != null) {
             launch {
-                buttonJobs.awaitAll()
+                buttonJobs.joinAll()
                 downloadGate.complete(Unit)
             }
         }
