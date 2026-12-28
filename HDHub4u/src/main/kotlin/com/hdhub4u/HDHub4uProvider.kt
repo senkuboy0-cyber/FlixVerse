@@ -84,10 +84,22 @@ class HDHub4uProvider : MainAPI() {
             """(?i)(?:^|[\s|\-–—])(?:EP?[-_ ]\s*(\d{1,3})|E(\d{1,3}))(?=$|[\s|\-–—\[])"""
         )
 
-        /** the episode number an E-row text carries (either capture group). */
-        private fun eRowNumber(text: String): Int? =
-            E_ROW_TEXT.find(text)?.groupValues?.let { (it.getOrNull(1) ?: it.getOrNull(2)) }
-                ?.takeIf { it.isNotBlank() }?.toIntOrNull()
+        /**
+         * the episode number an E-row text carries (either capture group).
+         *
+         * Kotlin's groupValues hands "" (NOT null) for a group that did not
+         * participate, so a plain `getOrNull(1) ?: getOrNull(2)` elvis never
+         * reaches group 2: "E01 - Drive | Instant | Watch" rows match the
+         * second alternative only, group 1 is "" and the elvis kept it -
+         * every E-numbered row parsed as null and such series fell into the
+         * season-pack movie fallback. Both groups are blank-checked here.
+         */
+        private fun eRowNumber(text: String): Int? {
+            val g = E_ROW_TEXT.find(text)?.groupValues ?: return null
+            val n = g.getOrNull(1)?.takeIf { it.isNotBlank() }
+                ?: g.getOrNull(2)?.takeIf { it.isNotBlank() }
+            return n?.toIntOrNull()
+        }
 
         val headers = mapOf(
             "User-Agent" to "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
@@ -446,6 +458,31 @@ class HDHub4uProvider : MainAPI() {
                         }
                         if (links.isNotEmpty()) rows.getOrPut(g) { mutableListOf() }.addAll(links)
                     }
+                }
+            }
+        }
+
+        // my-demon shape, as a named series fallback: a ": Single Episode
+        // 720p x264 Links :" section header followed by ONE h3/h4/h5 row per
+        // episode - "E01 – Drive | Instant | Watch" - whose links (hubdrive
+        // file, hubcdn file, per-episode greenmotors id) all belong to that
+        // exact episode. The section header itself carries no links and is
+        // dropped from rowList; only the E-numbered rows below it matter.
+        // Quality "Pack" rows before the section carry no episode marker and
+        // no watch link, so they are dropped. Runs when the generic loops
+        // above found nothing, before any pack/archive expansion could turn
+        // the page into a season-pack movie.
+        if (rows.isEmpty()) {
+            val hasSingleEpSection = doc.select("h3, h4, h5, b, strong, p").any {
+                SINGLE_EP_LABEL.containsMatchIn(it.text())
+            }
+            if (hasSingleEpSection) {
+                rowList.forEach { (rowText, links) ->
+                    val ep = EPISODE_TEXT.find(rowText)?.groupValues?.get(1)?.toIntOrNull()
+                        ?: eRowNumber(rowText)
+                        ?: SXXEYY.find(rowText)?.groupValues?.get(1)?.toIntOrNull()
+                        ?: return@forEach
+                    rows.getOrPut(ep) { mutableListOf() }.addAll(links)
                 }
             }
         }
