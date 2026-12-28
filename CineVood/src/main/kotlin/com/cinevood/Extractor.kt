@@ -6,6 +6,7 @@ import com.lagradost.cloudstream3.USER_AGENT
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.network.WebViewResolver
+import com.lagradost.cloudstream3.utils.JsUnpacker
 import com.lagradost.cloudstream3.utils.ExtractorApi
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
@@ -614,15 +615,31 @@ open class Gdflix : ExtractorApi() {
 }
 
 // ═══════════════════════════════════════════════════════════════
-// Filepress  (filepress.* SPA platform, also reached through
-// /file/video/<id>/ iframe urls on the movie pages)
+// Filepress  (filepress.* / filebee.* SPA platform, also reached
+// through /file/video/<id>/ iframe urls on the movie pages)
 //
-// Every action is a JSON API gated by the server; Cloudflare guards
-// the domain, so the first page request runs through CloudflareKiller
-// (the clearance cookies stay in the shared cookie jar for the
-// follow-up api calls). Sources, in order:
-// 1) watch online: GET /file/video/<id>/ -> thirdPartyDetails
-// 2) fast download: POST /api/file/downlaod/ -> job -> POST downlaod2/
+// The SPA loads its data from a JSON api whose base differs per
+// deployment (newer ones serve it under /api, older ones on the
+// site root), so the base is probed once. The watch flow mirrors
+// the page's own VideoDetails logic:
+// 1) GET <api>/file/video/<id>/ -> thirdPartyDetails
+//    - STREAMTAPE / FILEMOON / DOODSTREAM / STREAMWISH entries:
+//      GET <api>/file/video/<kind>/<id> -> {embedUrl, filecode,
+//      state, customDomain} - embedUrl is the iframe the page
+//      renders; when only a filecode exists the same fallback url
+//      the page builds is used (streamtape.to/e/<code>,
+//      filemoon.org/<code>/embed, dooood.com/e/<code>,
+//      <customDomain | embedwish.com>/e/<code>). Every resulting
+//      iframe goes through loadExtractor: families with an
+//      extractor in this plugin resolve here, any other host falls
+//      through to the Cloudstream built-ins.
+//    - FASTCDN / RCLOUD entries: the telegram-backed cdn code
+//      plays directly (https://bhdrive.xyz/<code>)
+//    - unknown types carrying an embedUrl: dispatched to the
+//      Cloudstream built-ins as well
+// 2) fast download: POST <site>/api/file/downlaod/ -> job ->
+//    POST downlaod2/ (the download api lives under /api on every
+//    deployment)
 // 3) dotFlix / telegram methods -> POST /api/file/downlaod/
 // ═══════════════════════════════════════════════════════════════
 
@@ -634,14 +651,40 @@ open class Filepress : ExtractorApi() {
     companion object {
         // the platform's SPA refuses anything that is not a 24 char id
         private val FILE_ID_REGEX = Regex("""([0-9a-fA-F]{24})""")
+
+        /** watch kinds served by the per-kind video endpoint */
+        private val KIND_PATHS = mapOf(
+            "STREAMTAPE" to "streamTape",
+            "FILEMOON" to "fileMoon",
+            "DOODSTREAM" to "doodStream",
+            "STREAMWISH" to "streamWish"
+        )
+
+        /** the fallback iframe url each kind builds from a bare filecode */
+        private fun kindFallback(kind: String, filecode: String, customDomain: String?): String? = when (kind) {
+            "STREAMTAPE" -> "https://streamtape.to/e/$filecode"
+            "FILEMOON" -> "https://filemoon.org/$filecode/embed"
+            "DOODSTREAM" -> "https://dooood.com/e/$filecode"
+            "STREAMWISH" -> "${customDomain?.takeIf { it.startsWith("http") } ?: "https://embedwish.com"}/e/$filecode"
+            else -> null
+        }
     }
 
     /** page + api headers for one deployment */
-    private fun apiHeaders(base: String, fileId: String): Map<String, String> = mapOf(
+    private fun apiHeaders(site: String, fileId: String): Map<String, String> = mapOf(
         "Accept" to "application/json, text/plain, */*",
-        "Origin" to base,
-        "Referer" to "$base/file/$fileId"
+        "Origin" to site,
+        "Referer" to "$site/file/$fileId"
     )
+
+    /** GET a JSON api url; null on a challenge / html / network error */
+    private suspend fun apiGet(url: String, headers: Map<String, String>): JSONObject? {
+        val res = runCatching { app.get(url, headers = headers, timeout = 60) }.getOrNull() ?: return null
+        if (!res.isSuccessful) return null
+        val text = res.text
+        if (text.isBlank() || text.contains("Just a moment") || text.trimStart().startsWith("<")) return null
+        return runCatching { JSONObject(text) }.getOrNull()
+    }
 
     private suspend fun emit(
         label: String,
@@ -664,197 +707,239 @@ open class Filepress : ExtractorApi() {
     ) {
         try {
             val fileId = FILE_ID_REGEX.find(url)?.groupValues?.get(1) ?: return
-            var base = getBaseUrl(url)
+            val site = getBaseUrl(url)
+            val headers = apiHeaders(site, fileId)
 
-            // first contact must clear Cloudflare; the cookie jar keeps the
-            // clearance for the follow-up api calls
-            val cf = CloudflareKiller()
-            runCatching {
-                val res = app.get(url, referer = referer, interceptor = cf, timeout = 60)
-                res.url.takeIf { it.startsWith("http") }?.let { base = getBaseUrl(it) }
-            }.getOrNull() ?: runCatching {
-                app.get(url, referer = referer, timeout = 60)
-            }
-
-            val headers = apiHeaders(base, fileId)
-
-            // file name for the quality tag
+            // ---- 1) find the api base: newer deployments answer under
+            // /api, older ones on the site root; a Cloudflare-walled
+            // deployment gets one WebView pass before the retry ----
+            var apiBase: String? = null
             var fileName: String? = null
-            runCatching {
-                val details = app.get("$base/api/file/get/$fileId", headers = headers, timeout = 60)
-                    .parsedSafe<Map<String, Any?>>()
-                val data = details?.get("data") as? Map<*, *>
-                fileName = ((data?.get("name") ?: data?.get("fileName")) as? String)
-                    ?.takeIf { it.isNotBlank() }
+            var info: JSONObject? = null
+
+            suspend fun probe(): Boolean {
+                for (candidate in listOf("$site/api", site)) {
+                    val res = apiGet("$candidate/file/get/$fileId", headers) ?: continue
+                    if (res.optBoolean("status", false)) {
+                        apiBase = candidate
+                        info = res
+                        return true
+                    }
+                }
+                return false
             }
 
-            var emitted = false
+            if (!probe()) {
+                // the api itself can sit behind the Cloudflare wall on some
+                // deployments - one solver pass, then probe again
+                runCatching { app.get(url, referer = referer, interceptor = CloudflareKiller(), timeout = 60) }
+                if (!probe()) return
+            }
 
-            // 1) watch online - strictly server-gated: sources only exist when
-            //    the server prepared the watch stream, otherwise nothing is emitted
-            runCatching {
-                val details = app.get("$base/file/video/$fileId/", headers = headers, timeout = 60)
-                    .parsedSafe<Map<String, Any?>>()
-                if (details?.get("status") == true) {
-                    val data = details["data"] as? Map<*, *>
-                    val name = (data?.get("name") as? String)?.takeIf { it.isNotBlank() } ?: fileName
-                    val sources = data?.get("thirdPartyDetails") as? List<*> ?: emptyList<Any>()
-                    val seen = mutableSetOf<String>()
-                    for (i in 0 until minOf(4, sources.size)) {
-                        val source = sources[i] as? Map<*, *> ?: continue
-                        val link = resolveWatchSource(base, fileId, i, source, headers) ?: continue
-                        if (seen.add(link)) {
-                            emit("Filepress [Online]", link, name, callback)
-                            emitted = true
-                        }
-                    }
+            val base = apiBase ?: return
+            val data = info?.optJSONObject("data")
+            fileName = data?.optString("name")?.takeIf { it.isNotBlank() }
+
+            // alternativeSource entries can carry ready iframes directly
+            data?.optJSONArray("alternativeSource")?.let { alts ->
+                for (i in 0 until alts.length()) {
+                    val altUrl = alts.optJSONObject(i)?.optString("url")?.takeIf { it.startsWith("http") }
+                        ?: continue
+                    runCatching { loadExtractor(altUrl, url, subtitleCallback, callback) }
                 }
             }
 
-            // 2) fast download (gpixelFastDownload) - two-stage job with
-            //    polling: stage 1 POST /api/file/downlaod/ -> 24 hex job id
-            //    (or a running job); stage 2 POST /api/file/downlaod2/ -> the
-            //    direct link once the server-side copy finished. A single
-            //    immediate call usually lands mid-job, hence the retry loops.
-            runCatching {
-                var jobId: String? = null
+            // ---- 2) watch online: thirdPartyDetails -> iframes ----
+            runCatching { watchFlow(base, fileId, fileName, headers, subtitleCallback, callback) }
 
-                for (attempt in 0 until 5) {
-                    val init = app.post(
-                        "$base/api/file/downlaod/",
-                        headers = headers,
-                        json = mapOf("id" to fileId, "method" to "gpixelFastDownload", "captchaValue" to ""),
-                        timeout = 60
-                    ).parsedSafe<Map<String, Any?>>()
-
-                    // a hard refusal ("err":"FAST_UNAVAILABLE" / "DOWNLOAD_FAILED")
-                    // will never change, do not spin on it
-                    if (init?.get("err") != null) break
-
-                    val data = init?.takeIf { it["status"] == true }?.get("data")
-                    if (data is String) {
-                        if (data.startsWith("http")) {
-                            emit("Filepress", data, fileName, callback)
-                            return
-                        }
-                        if (data.matches(Regex("^[0-9a-f]{24}$"))) {
-                            jobId = data
-                            break
-                        }
-                        break // unexpected answer -> do not spin on it
-                    }
-                    // data can also be a pending object ({"status":"pending",
-                    // "progress":0}); keep polling, the server-side copy
-                    // usually finishes within a few tries
-                    delay(4000)
-                }
-
-                // only abandon the fast-download block here - a bare return
-                // would skip the dotFlix / telegram methods below, the only
-                // ones that work for many files
-                val job = jobId ?: return@runCatching
-
-                for (attempt in 0 until 8) {
-                    val result = app.post(
-                        "$base/api/file/downlaod2/",
-                        headers = headers,
-                        json = mapOf("id" to job, "method" to "gpixelFastDownload", "captchaValue" to ""),
-                        timeout = 60
-                    ).parsedSafe<Map<String, Any?>>()
-
-                    val link = result?.takeIf { it["status"] == true }
-                        ?.let { it["data"] as? String }
-                        ?.takeIf { it.startsWith("http") }
-
-                    if (link != null) {
-                        emit("Filepress", link, fileName, callback)
-                        return
-                    }
-                    delay(5000)
-                }
-            }
-
-            // 3) remaining methods - the server answers "Method Not Found" /
-            // status:false when the file does not have them
-            for (method in listOf("dotFlixDownlaod", "telegramDownload")) {
-                if (emitted && method == "telegramDownload") continue
-                val response = runCatching {
-                    app.post(
-                        "$base/api/file/downlaod/",
-                        headers = headers,
-                        json = mapOf("id" to fileId, "method" to method, "captchaValue" to ""),
-                        timeout = 60
-                    ).parsedSafe<Map<String, Any?>>()
-                }.getOrNull() ?: continue
-
-                if (response["status"] != true) continue
-                val link = (response["data"] as? String)?.takeIf { it.startsWith("http") } ?: continue
-
-                when {
-                    // dotFlixDownlaod -> https://new3.dotflix.shop/share/<code> (Turnstile page)
-                    link.contains("dotflix", true) -> {
-                        val resolved = resolveDotflix(link)
-                        if (resolved != null) {
-                            emit("Filepress", resolved.first, resolved.second ?: fileName, callback)
-                            return
-                        }
-                    }
-                    // telegramDownload -> https://tgfiles.space?start=<token> (cloudflare)
-                    link.contains("tgfiles", true) -> {
-                        val resolved = resolveThroughWebView(link, "https://$base/")
-                        if (resolved != null) {
-                            emit("Filepress", resolved, fileName, callback)
-                            return
-                        }
-                    }
-                    // any other method that hands out a direct link
-                    else -> {
-                        emit("Filepress", link, fileName, callback)
-                        return
-                    }
-                }
-            }
+            // ---- 3) downloads ----
+            downloadFlow(site, fileId, fileName, headers, callback)
         } catch (_: Exception) {
             // nothing emitted
         }
     }
 
     /**
-     * One watch source. FASTCDN / RCLOUD entries with a file code stream
-     * through the telegram-backed CDN; every other type goes through the
-     * per-index API.
+     * The watch flow: every thirdPartyDetails entry becomes the iframe the
+     * page would render, dispatched through loadExtractor (this plugin's
+     * families first, then the Cloudstream built-ins).
      */
-    private suspend fun resolveWatchSource(
+    private suspend fun watchFlow(
         base: String,
         fileId: String,
-        index: Int,
-        source: Map<*, *>,
-        headers: Map<String, String>
-    ): String? {
-        val type = source["type"] as? String
-        val filecode = (source["filecode"] ?: source["fileCode"]) as? String
+        fileName: String?,
+        headers: Map<String, String>,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        val details = apiGet("$base/file/video/$fileId/", headers) ?: return
+        if (!details.optBoolean("status", false)) return
+        val tpd = details.optJSONObject("data")?.optJSONArray("thirdPartyDetails") ?: return
 
-        if ((type == "FASTCDN" || type == "RCLOUD") && !filecode.isNullOrBlank() && filecode.length > 5) {
-            if (filecode.startsWith("http")) return filecode
+        val seen = mutableSetOf<String>()
+        for (i in 0 until tpd.length()) {
+            val entry = tpd.optJSONObject(i) ?: continue
+            val type = entry.optString("type").trim().uppercase()
+
+            when {
+                // the entry already carries the iframe url
+                entry.optString("embedUrl").startsWith("http") -> {
+                    val embed = entry.optString("embedUrl")
+                    if (seen.add(embed)) loadExtractor(embed, "$base/file/$fileId", subtitleCallback, callback)
+                }
+
+                // telegram-backed cdn: the code plays directly
+                type == "FASTCDN" || type == "RCLOUD" -> {
+                    var code = entry.optString("filecode").takeIf { it.length > 5 }
+                    if (code == null) {
+                        code = apiGet("$base/file/video/fastCDN/$fileId", headers)
+                            ?.takeIf { it.optBoolean("status", false) }
+                            ?.optJSONObject("data")?.optString("fileCode")?.takeIf { it.length > 5 }
+                    }
+                    if (code != null) {
+                        val link = if (code.startsWith("http")) code else "https://bhdrive.xyz/$code"
+                        if (seen.add(link)) emit("Filepress [Online]", link, fileName, callback)
+                    }
+                }
+
+                // the stream-host kinds: per-kind endpoint -> embedUrl / fallback
+                KIND_PATHS.containsKey(type) -> {
+                    val kindPath = KIND_PATHS[type] ?: continue
+                    val host = apiGet("$base/file/video/$kindPath/$fileId", headers)
+                        ?.takeIf { it.optBoolean("status", false) }?.optJSONObject("data")
+                    val embed = host?.optString("embedUrl")?.takeIf { it.startsWith("http") }
+                    val state = host?.optString("state").orEmpty()
+                    val filecode = host?.optString("filecode")?.takeIf { it.isNotBlank() }
+                    val customDomain = host?.optString("customDomain")?.takeIf { it.isNotBlank() }
+
+                    val iframe = when {
+                        // state ready -> the embedUrl is the iframe the page renders
+                        embed != null && state == "ready" -> embed
+                        // no state yet but a filecode -> the page builds the fallback url
+                        embed == null && filecode != null -> kindFallback(type, filecode, customDomain)
+                        else -> null
+                    } ?: continue
+
+                    if (seen.add(iframe)) {
+                        runCatching { loadExtractor(iframe, "$base/file/$fileId", subtitleCallback, callback) }
+                    }
+                }
+
+                // unknown type without an embedUrl: nothing to dispatch
+                else -> {}
+            }
         }
+    }
 
+    /**
+     * The download flow (the download api lives under /api on every
+     * deployment): gpixelFastDownload two-stage job, then the dotFlix and
+     * telegram methods.
+     */
+    private suspend fun downloadFlow(
+        site: String,
+        fileId: String,
+        fileName: String?,
+        headers: Map<String, String>,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        val downloadBase = "$site/api"
+
+        // 1) fast download - two-stage job with polling
         runCatching {
-            val res = app.get("$base/file/video/$index/$fileId", headers = headers, timeout = 60)
-                .parsedSafe<Map<String, Any?>>()
-            if (res?.get("status") == true) {
-                val link = (res["data"] as? Map<*, *>)?.get("url") as? String
-                if (link != null && link.startsWith("http")) return link
+            var jobId: String? = null
+
+            for (attempt in 0 until 5) {
+                val init = app.post(
+                    "$downloadBase/file/downlaod/",
+                    headers = headers,
+                    json = mapOf("id" to fileId, "method" to "gpixelFastDownload", "captchaValue" to ""),
+                    timeout = 60
+                ).parsedSafe<Map<String, Any?>>()
+
+                // a hard refusal ("err":"FAST_UNAVAILABLE" / "DOWNLOAD_FAILED")
+                // will never change, do not spin on it
+                if (init?.get("err") != null) break
+
+                val data = init?.takeIf { it["status"] == true }?.get("data")
+                if (data is String) {
+                    if (data.startsWith("http")) {
+                        emit("Filepress", data, fileName, callback)
+                        return
+                    }
+                    if (data.matches(Regex("^[0-9a-f]{24}$"))) {
+                        jobId = data
+                        break
+                    }
+                    break // unexpected answer -> do not spin on it
+                }
+                // data can also be a pending object ({"status":"pending",
+                // "progress":0}); keep polling, the server-side copy
+                // usually finishes within a few tries
+                delay(4000)
+            }
+
+            val job = jobId ?: return@runCatching
+
+            for (attempt in 0 until 8) {
+                val result = app.post(
+                    "$downloadBase/file/downlaod2/",
+                    headers = headers,
+                    json = mapOf("id" to job, "method" to "gpixelFastDownload", "captchaValue" to ""),
+                    timeout = 60
+                ).parsedSafe<Map<String, Any?>>()
+
+                val link = result?.takeIf { it["status"] == true }
+                    ?.let { it["data"] as? String }
+                    ?.takeIf { it.startsWith("http") }
+
+                if (link != null) {
+                    emit("Filepress", link, fileName, callback)
+                    return
+                }
+                delay(5000)
             }
         }
 
-        runCatching {
-            val res = app.get("$base/file/video/fastCDN/$fileId", headers = headers, timeout = 60)
-                .parsedSafe<Map<String, Any?>>()
-            val code = (res?.get("data") as? Map<*, *>)?.get("fileCode") as? String
-            if (!code.isNullOrBlank() && code.length > 5) return "https://bhdrive.xyz/$code"
-        }
+        // 2) remaining methods - the server answers "Method Not Found" /
+        //    status:false when the file does not have them
+        for (method in listOf("dotFlixDownlaod", "telegramDownload")) {
+            val response = runCatching {
+                app.post(
+                    "$downloadBase/file/downlaod/",
+                    headers = headers,
+                    json = mapOf("id" to fileId, "method" to method, "captchaValue" to ""),
+                    timeout = 60
+                ).parsedSafe<Map<String, Any?>>()
+            }.getOrNull() ?: continue
 
-        return null
+            if (response["status"] != true) continue
+            val link = (response["data"] as? String)?.takeIf { it.startsWith("http") } ?: continue
+
+            when {
+                // dotFlixDownlaod -> https://new3.dotflix.shop/share/<code> (Turnstile page)
+                link.contains("dotflix", true) -> {
+                    val resolved = resolveDotflix(link)
+                    if (resolved != null) {
+                        emit("Filepress", resolved.first, resolved.second ?: fileName, callback)
+                        return
+                    }
+                }
+                // telegramDownload -> https://tgfiles.space?start=<token> (cloudflare)
+                link.contains("tgfiles", true) -> {
+                    val resolved = resolveThroughWebView(link, "$site/")
+                    if (resolved != null) {
+                        emit("Filepress", resolved, fileName, callback)
+                        return
+                    }
+                }
+                // any other method that hands out a direct link
+                else -> {
+                    emit("Filepress", link, fileName, callback)
+                    return
+                }
+            }
+        }
     }
 
     /**
@@ -868,7 +953,7 @@ open class Filepress : ExtractorApi() {
             val sharingCode = shareUrl.trimEnd('/').substringAfterLast('/')
 
             val shareHtml = app.get(shareUrl, interceptor = CloudflareKiller(), timeout = 60).text
-            val verifyUrl = Regex("""https://[a-z0-9.-]*dotflix\.[a-z.]+/share/[A-Za-z0-9]{4,16}\b""")
+            val verifyUrl = Regex("""https://[a-z0-9.-]*dotflix\.[a-z.]+/share/[A-Za-z0-9]{4,16}""")
                 .findAll(shareHtml).map { it.value }.firstOrNull { it != shareUrl } ?: return null
 
             var fileName: String? = null
@@ -932,6 +1017,7 @@ open class Filepress : ExtractorApi() {
         }
     }
 }
+
 
 // ═══════════════════════════════════════════════════════════════
 // OxxFile  (oxxfile.info /p/<code> packs and /s/<code> single files)
@@ -1396,4 +1482,140 @@ class Vinovo : ExtractorApi() {
             // nothing emitted
         }
     }
+}
+
+// ═══════════════════════════════════════════════════════════════
+// DoodStream  (dood.to / d000d.com / dooood.com / ds2play.com /e/)
+//
+// The embed page requests /pass_md5/<id>/<token>, whose plain-text
+// answer is the cdn base of the file; the playable url is that base
+// + 10 random chars + "?token=<token>&expiry=<now>" (the page's
+// own makePlay()). The cdn answers 302 to the final video host,
+// which ExoPlayer follows itself.
+// ═══════════════════════════════════════════════════════════════
+
+open class DoodBase : ExtractorApi() {
+    override var name = "DoodStream"
+    override var mainUrl = "dood"
+    override val requiresReferer = false
+
+    override suspend fun getUrl(
+        url: String,
+        referer: String?,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        try {
+            val host = getBaseUrl(url)
+            val html = app.get(url, headers = SITE_UA, referer = referer, timeout = 60).text
+            val md5Path = Regex("""['"](?:https?://[^'"]*)?/pass_md5/([^'"]+)['"]""")
+                .find(html)?.groupValues?.get(1) ?: return
+            val token = md5Path.substringAfterLast('/')
+
+            // plain-text answer: the cdn base of the file (follows a 301 to
+            // the current delivery domain itself)
+            val cdnBase = app.get(
+                "$host/pass_md5/$md5Path",
+                headers = SITE_UA,
+                referer = url,
+                timeout = 60
+            ).text.trim()
+            if (!cdnBase.startsWith("http")) return
+
+            // makePlay(): 10 random chars + token + expiry
+            val chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+            val random = buildString { repeat(10) { append(chars.random()) } }
+            val direct = "$cdnBase$random?token=$token&expiry=${System.currentTimeMillis()}"
+
+            Emit.link(name, "", direct, null, HashSet(), callback)
+        } catch (_: Exception) {
+            // nothing emitted
+        }
+    }
+}
+
+/** the delivery mirrors seen on the filepress pages (one class each so
+ *  loadExtractor routes every domain of the family here) */
+class Dood : DoodBase() {
+    override var mainUrl = "dood"          // dood.to / dood.la / dood.wf / ...
+}
+class D000d : DoodBase() {
+    override var name = "DoodStream"        // d000d.com
+    override var mainUrl = "d000d"
+}
+class Dooood : DoodBase() {
+    override var mainUrl = "dooood"         // dooood.com
+}
+class Ds2Play : DoodBase() {
+    override var mainUrl = "ds2play"         // ds2play.com
+}
+
+// ═══════════════════════════════════════════════════════════════
+// StreamWish  (streamwish.com / embedwish.com / wishonly.site /
+// awish.* /e/<code>)
+//
+// The embed page packs its jwplayer setup in an eval(p,a,c,k,e,d)
+// packer; unpacking reveals the links object holding the hls
+// entries (hls2 = master.m3u8, hls3 = master.txt variant) and the
+// player plays the first one present (hls4 || hls3 || hls2).
+// ═══════════════════════════════════════════════════════════════
+
+open class StreamWishBase : ExtractorApi() {
+    override var name = "StreamWish"
+    override var mainUrl = "streamwish"
+    override val requiresReferer = false
+
+    override suspend fun getUrl(
+        url: String,
+        referer: String?,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        try {
+            val page = app.get(url, headers = SITE_UA, referer = referer, timeout = 60).text
+            val packed = Regex("""eval\(function\(p,a,c,k,e,d\)[\s\S]+?\.split\('\|'\)\)\)""")
+                .find(page)?.value
+                ?: Regex("""eval\(function\(p,a,c,k,e,d\)[\s\S]+?'\.split\('\|'\)""").find(page)?.value
+                ?: return
+
+            val unpacked = JsUnpacker(packed).unpack() ?: return
+
+            // the page plays hls4 || hls3 || hls2 - collect every entry
+            val links = Regex("""["'](hls\d+)["']\s*:\s*"(https?://[^"]+)"""")
+                .findAll(unpacked).map { it.groupValues[2] }.toList()
+            if (links.isEmpty()) return
+
+            val base = getBaseUrl(url)
+            val pick = links.firstOrNull { it.endsWith(".m3u8") || it.contains(".m3u8?") }
+                ?: links.first()
+            val m3u8 = if (pick.startsWith("http")) pick else "$base${if (pick.startsWith("/")) pick else "/$pick"}"
+
+            callback.invoke(
+                newExtractorLink(name, name, m3u8, ExtractorLinkType.M3U8) {
+                    this.referer = "$base/"
+                    this.quality = Qualities.Unknown.value
+                }
+            )
+        } catch (_: Exception) {
+            // nothing emitted
+        }
+    }
+}
+
+/** the streamwish family mirrors (one class each so loadExtractor
+ *  routes every domain of the family here) */
+class StreamWish : StreamWishBase() {
+    override var mainUrl = "streamwish"     // streamwish.com / streamwish.to
+}
+class EmbedWish : StreamWishBase() {
+    override var mainUrl = "embedwish"      // embedwish.com
+}
+class WishOnly : StreamWishBase() {
+    override var mainUrl = "wishonly"       // wishonly.site
+}
+class Awish : StreamWishBase() {
+    override var mainUrl = "awish"           // awish.pro / awish.info
+}
+class VidWish : StreamWishBase() {
+    override var mainUrl = "vidwish"         // vidwish.com
 }

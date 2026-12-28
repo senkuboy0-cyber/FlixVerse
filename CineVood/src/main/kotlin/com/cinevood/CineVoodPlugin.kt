@@ -22,5 +22,18 @@ class CineVoodPlugin : Plugin() {
         registerExtractorAPI(Vidara())         // vidara.to / vidaraa.cc watch pages (jwplayer m3u8)
         registerExtractorAPI(StrmUp())         // strmup.to watch pages
         registerExtractorAPI(Vinovo())         // vinovo.to download/watch pages
+
+        // DoodStream family (dood.to / d000d.com / dooood.com / ds2play.com)
+        registerExtractorAPI(Dood())
+        registerExtractorAPI(D000d())
+        registerExtractorAPI(Dooood())
+        registerExtractorAPI(Ds2Play())
+
+        // StreamWish family (streamwish.com / embedwish.com / wishonly.site / awish.* / vidwish.com)
+        registerExtractorAPI(StreamWish())
+        registerExtractorAPI(EmbedWish())
+        registerExtractorAPI(WishOnly())
+        registerExtractorAPI(Awish())
+        registerExtractorAPI(VidWish())
     }
 }
