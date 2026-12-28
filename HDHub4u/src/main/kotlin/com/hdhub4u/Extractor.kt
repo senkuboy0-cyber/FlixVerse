@@ -1131,13 +1131,29 @@ open class PlayDrive : HdPlay() {
 // ─────────────────────────────────────────────────────────────
 // StreamTape  (streamtape.cc/v/<id>/<file name>)
 //
-// The watch buttons of old series pages decode (greenmotors) straight into
-// streamtape /v/ links. The page hides the direct url in the classic
-// robotlink script:
-//   document.getElementById('norobotlink').innerHTML =
-//       '//st' + ('x....get_video?id=..&expires=..&ip=..&token=..').substring(1).substring(2);
-// get_video?..&dl=1 answers 302 with the tapecontent.net file (the token is
-// bound to the requesting ip, so it must be fetched on the device).
+// The watch buttons of series pages (my-demon shape) decode (greenmotors)
+// straight into streamtape /v/ links. The page hides the direct url behind
+// a two-layer decoy scheme:
+//   - the STATIC divs (ideoooolink / norobotlink / captchalink text
+//     content) carry DECOY get_video urls with a wrong token: they answer
+//     200 html, never a media redirect. The old code's first regex match
+//     came from these divs and also swallowed the following markup (the
+//     char class had no '<'), so no link was ever extracted.
+//   - the REAL url is only assembled by the script into innerHTML:
+//       document.getElementById('norobotlink').innerHTML =
+//         '//streamtap' + ('xcde.cc/get_video?id=..&token=REAL')
+//           .substring(1).substring(2);
+//     = prefix + junk.drop(3). A second innerHTML family uses
+//     .substring(4) (= junk.drop(4)). The ideoooolink variant usually
+//     assembles a broken id (an extra char) - the verification below
+//     filters such candidates out.
+// get_video?..&dl=1 answers 302 with the tapecontent.net file - but only
+// to GET: HEAD answers 200 html now, so the redirect is read from a GET
+// without following it. The token is bound to the requesting ip, so the
+// page and the get_video call must run on the device.
+// Candidates are tried in order (script-built norobotlink first, then the
+// other innerHTML assembles, then plain occurrences for old layouts /
+// clones) and the first one that yields an http redirect is emitted.
 // Quality comes from the file name in the /v/ url.
 // ─────────────────────────────────────────────────────────────
 
@@ -1145,6 +1161,34 @@ open class StreamTape : ExtractorApi() {
     override var name = "StreamTape"
     override var mainUrl = "streamtape.cc"
     override val requiresReferer = false
+
+    companion object {
+        /**
+         * innerHTML assemble with .substring(1).substring(2) (= drop 3 chars).
+         * "get_video" must NOT be required inside the junk literal: the
+         * obfuscation splits it anywhere - one request keeps the whole word
+         * in the junk, the next only "get_v" in the prefix and "ideo?id=" in
+         * the junk. The assembled link is filtered below instead.
+         */
+        private val SCRIPT_SUB12 = Regex(
+            """document\.getElementById\('([^']+)'\)\.innerHTML\s*=\s*['"]([^'"]*)['"]\s*\+\s*(?:''\s*\+\s*)?\(\s*['"]([^'"]*)['"]\s*\)\.substring\(1\)\.substring\(2\)"""
+        )
+
+        /** innerHTML assemble with .substring(4) (= drop 4 chars) */
+        private val SCRIPT_SUB4 = Regex(
+            """document\.getElementById\('([^']+)'\)\.innerHTML\s*=\s*['"]([^'"]*)['"]\s*\+\s*(?:''\s*\+\s*)?\(\s*['"]([^'"]*)['"]\s*\)\.substring\(4\)"""
+        )
+
+        /**
+         * Any plain get_video url (old layout / clones). '<' and whitespace
+         * must stay excluded: the static div content runs straight into
+         * "</div>" markup and the old char class ([^'"]+) swallowed it.
+         */
+        private val PLAIN_LINK = Regex("""get_video\?id=[^'"<>\s]+""")
+
+        /** "/host/get_video?.." - the div content includes the host name itself */
+        private val HOST_PATH = Regex("""^[^/\s"']+\.[a-zA-Z]{2,}/""")
+    }
 
     override suspend fun getUrl(
         url: String,
@@ -1156,11 +1200,63 @@ open class StreamTape : ExtractorApi() {
             val page = app.get(url, headers = HubResolver.ua)
             val html = page.text
             val fileName = url.substringAfterLast('/')
-            val gv = Regex("""get_video\?id=[^'"]+""").find(html)?.value ?: return
-            val direct = "${getBaseUrl(page.url)}/${gv}&dl=1"
-            val final = resolveFinalUrl(direct, page.url) ?: return
-            if (final == direct || !final.startsWith("http")) return
-            HubCloud.emit(name, fileName, final, page.url, HashSet(), callback)
+
+            // script-assembled candidates: (div id, assembled link)
+            val script = mutableListOf<Pair<String, String>>()
+            SCRIPT_SUB12.findAll(html).forEach { m ->
+                val link = (m.groupValues[2] + m.groupValues[3].drop(3)).replace("\\/", "/")
+                if (link.contains("get_video")) script.add(m.groupValues[1] to link)
+            }
+            SCRIPT_SUB4.findAll(html).forEach { m ->
+                val link = (m.groupValues[2] + m.groupValues[3].drop(4)).replace("\\/", "/")
+                if (link.contains("get_video")) script.add(m.groupValues[1] to link)
+            }
+            val plain = PLAIN_LINK.findAll(html)
+                .map { it.value.replace("&amp;", "&") }
+                .toList()
+
+            /** '//host/x', '/host/x' and bare 'get_video?..' -> absolute url */
+            fun absolutize(link: String): String = when {
+                link.startsWith("http") -> link
+                link.startsWith("//") -> "https:$link"
+                link.startsWith("/") && HOST_PATH.containsMatchIn(link.drop(1)) ->
+                    "https://" + link.drop(1) // "/streamtape.cc/..." includes the host
+                else -> "${getBaseUrl(page.url)}/${link.removePrefix("/")}"
+            }
+
+            // norobotlink first (carries the real token on current pages),
+            // then the other innerHTML assembles, then plain occurrences
+            val ordered = script.sortedBy { it.first != "norobotlink" }.map { it.second } + plain
+            for (link in ordered.distinct()) {
+                val target = absolutize(link)
+                val withDl = if (target.contains("?")) "$target&dl=1" else "$target?dl=1"
+                // HEAD answers 200 html on streamtape now - only GET reveals
+                // the 302 to the tapecontent.net file
+                var final = runCatching {
+                    val res = app.get(
+                        withDl,
+                        headers = HubResolver.ua,
+                        referer = page.url,
+                        allowRedirects = false
+                    )
+                    (res.headers["Location"] ?: res.headers["location"])
+                        ?.takeIf { it.startsWith("http") }
+                }.getOrNull() ?: continue
+                // follow the remaining hops (media CDNs answer HEAD fine);
+                // the get_video hop already ran above
+                var hops = 0
+                while (hops < 4) {
+                    val next = runCatching {
+                        val r = app.head(final, allowRedirects = false, timeout = 8000L, referer = page.url)
+                        (r.headers["Location"] ?: r.headers["location"])?.takeIf { it.startsWith("http") }
+                    }.getOrNull()
+                    if (next == null) break
+                    final = next
+                    hops++
+                }
+                HubCloud.emit(name, fileName, final, page.url, HashSet(), callback)
+                return
+            }
         } catch (_: Exception) {
             // nothing emitted
         }
