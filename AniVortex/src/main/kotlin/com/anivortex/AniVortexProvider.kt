@@ -42,8 +42,10 @@ class AniVortexProvider : MainAPI() {
          * integers, the API with cursors: page 1 needs no cursor; every
          * fetched page's next_cursor becomes the cursor of the next page.
          * (data -> page -> cursor-to-fetch-that-page)
+         * Mainpage sections load concurrently, hence the concurrent map.
          */
-        private val ottCursors = HashMap<String, HashMap<Int, String>>()
+        private val ottCursors =
+            java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.ConcurrentHashMap<Int, String>>()
 
         /** numeric pixel quality of a playback source ("1080,720,480" -> 1080) */
         private fun qualityOf(quality: String?): Int {
@@ -88,7 +90,9 @@ class AniVortexProvider : MainAPI() {
      * the closest known one, so sequential browsing stays a single request.
      */
     private suspend fun ottPage(data: String, slug: String, page: Int): Pair<List<SearchResponse>, Boolean> {
-        val cursors = ottCursors.getOrPut(data) { HashMap() }
+        val cursors = ottCursors.getOrPut(data) {
+            java.util.concurrent.ConcurrentHashMap<Int, String>()
+        }
 
         var cursor = cursors[page]
         var walkFrom = 1

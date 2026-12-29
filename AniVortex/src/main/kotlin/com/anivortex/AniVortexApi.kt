@@ -10,10 +10,6 @@ import com.lagradost.cloudstream3.CloudStreamApp.Companion.getKey
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.removeKey
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.setKey
 import com.lagradost.cloudstream3.app
-import org.bouncycastle.asn1.x500.X500Name
-import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder
-import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
-import java.math.BigInteger
 import java.net.URLEncoder
 import java.security.KeyFactory
 import java.security.KeyPair
@@ -24,7 +20,6 @@ import java.security.SecureRandom
 import java.security.Signature
 import java.security.spec.ECGenParameterSpec
 import java.security.spec.PKCS8EncodedKeySpec
-import java.util.Date
 import java.util.UUID
 
 // ─────────────────────────────────────────────────────────────
@@ -34,7 +29,11 @@ import java.util.UUID
 // installation signature (ECDSA P-256).
 //
 // 1. POST /api/v1/install/challenge  (platform / package / version)
-// 2. Generate an EC P-256 key pair + a self-signed X.509 certificate
+// 2. Generate an EC P-256 key pair + a self-signed X.509 certificate.
+//    The certificate is assembled as raw DER by hand (version v3, serial,
+//    ecdsa-with-SHA256 alg, CN issuer/subject, validity, the standard
+//    SubjectPublicKeyInfo of the public key, signed with SHA256withECDSA)
+//    - no certificate library, the app ships none at runtime.
 // 3. Sign the proof message
 //        ANIVORTEX-INSTALL-REGISTER-V1
 //        {challenge_id}
@@ -114,20 +113,93 @@ object AniVortexApi {
         initialize(ECGenParameterSpec("secp256r1"), SecureRandom())
     }.generateKeyPair()
 
-    /** self-signed X.509 certificate for the public key, DER -> standard base64 (no wrap) */
-    private fun selfSignedCert(keyPair: KeyPair): String? = runCatching {
-        val owner = X500Name("CN=anivortex-install")
+    // ───────────── minimal DER writer (X.509 with no crypto library) ─────────────
+
+    /** DER length bytes of a content of `size` bytes */
+    private fun derLen(size: Int): ByteArray {
+        if (size < 0x80) return byteArrayOf(size.toByte())
+        val body = when {
+            size <= 0xFF -> byteArrayOf(size.toByte())
+            size <= 0xFFFF -> byteArrayOf((size shr 8).toByte(), size.toByte())
+            else -> byteArrayOf((size shr 16).toByte(), (size shr 8).toByte(), size.toByte())
+        }
+        return byteArrayOf((0x80 or body.size).toByte()) + body
+    }
+
+    /** one DER element: tag, length, content */
+    private fun tlv(tag: Int, content: ByteArray): ByteArray =
+        byteArrayOf(tag.toByte()) + derLen(content.size) + content
+
+    /** a dotted OID string as a full DER OBJECT IDENTIFIER element */
+    private fun oidElement(oidString: String): ByteArray {
+        val parts = oidString.split('.').map { it.toInt() }
+        var content = byteArrayOf((parts[0] * 40 + parts[1]).toByte())
+        for (p in parts.drop(2)) {
+            // base-128, little-endian digits, continuation bit on all but the last
+            var v = p
+            val digits = mutableListOf<Int>()
+            do {
+                digits.add(v and 0x7f)
+                v = v shr 7
+            } while (v > 0)
+            for (i in digits.size - 1 downTo 0) {
+                val cont = if (i == 0) 0 else 0x80
+                content += (digits[i] or cont).toByte()
+            }
+        }
+        return tlv(0x06, content)
+    }
+
+    /** AlgorithmIdentifier of ecdsa-with-SHA256 (no parameters) */
+    private fun ecdsaSha256AlgId() = tlv(0x30, oidElement("1.2.840.10045.4.3.2"))
+
+    /** a Name with a single CN RDN "anivortex-install" */
+    private fun cnName(): ByteArray {
+        val atv = tlv(0x30, oidElement("2.5.4.3") + tlv(0x0C, "anivortex-install".toByteArray(Charsets.UTF_8)))
+        return tlv(0x30, tlv(0x31, atv))
+    }
+
+    /** a UTCTime element of the given epoch millis */
+    private fun utcTime(millis: Long): ByteArray {
+        val cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC"))
+        cal.timeInMillis = millis
+        fun two(n: Int) = "%02d".format(n)
+        val s = two(cal.get(java.util.Calendar.YEAR) % 100) +
+            two(cal.get(java.util.Calendar.MONTH) + 1) +
+            two(cal.get(java.util.Calendar.DAY_OF_MONTH)) +
+            two(cal.get(java.util.Calendar.HOUR_OF_DAY)) +
+            two(cal.get(java.util.Calendar.MINUTE)) +
+            two(cal.get(java.util.Calendar.SECOND)) + "Z"
+        return tlv(0x17, s.toByteArray(Charsets.US_ASCII))
+    }
+
+    /**
+     * Self-signed X.509 v3 certificate for the key pair's public key, DER
+     * assembled by hand and signed with SHA256withECDSA. Returned as standard
+     * base64 without line wrapping (the certificate_chain form the API takes).
+     */
+    private fun buildLeafCertificate(keyPair: KeyPair): String? {
+        val alg = ecdsaSha256AlgId()
+        val name = cnName()
         val now = System.currentTimeMillis()
-        val holder = JcaX509v3CertificateBuilder(
-            owner,
-            BigInteger(63, SecureRandom()),
-            Date(now - 86_400_000L),
-            Date(now + 10L * 365 * 24 * 3600 * 1000),
-            owner,
-            keyPair.public
-        ).build(JcaContentSignerBuilder("SHA256withECDSA").build(keyPair.private))
-        Base64.encodeToString(holder.encoded, Base64.NO_WRAP)
-    }.getOrNull()
+        val validity = tlv(0x30, utcTime(now - 86_400_000L) + utcTime(now + 10L * 365 * 24 * 3600 * 1000))
+        // positive serial: 16 random bytes, sign bit cleared, leading zeros stripped
+        val serialBytes = ByteArray(16)
+        SecureRandom().nextBytes(serialBytes)
+        serialBytes[0] = (serialBytes[0].toInt() and 0x7F).toByte()
+        var start = 0
+        while (start < serialBytes.size - 1 && serialBytes[start] == 0.toByte()) start++
+        val serial = tlv(0x02, serialBytes.copyOfRange(start, serialBytes.size))
+        val version = tlv(0xA0, tlv(0x02, byteArrayOf(2)))
+        // the standard X.509 SubjectPublicKeyInfo DER of the EC public key
+        val spki = keyPair.public.encoded ?: return null
+
+        val tbs = tlv(0x30, version + serial + alg + name + validity + name + spki)
+        val signature = signEcdsa(keyPair.private, tbs) ?: return null
+        val sigBits = tlv(0x03, byteArrayOf(0) + signature)
+        val cert = tlv(0x30, tbs + alg + sigBits)
+        return Base64.encodeToString(cert, Base64.NO_WRAP)
+    }
 
     /** full challenge -> register flow; the credentials are persisted on success */
     private suspend fun register(): Creds? {
@@ -148,7 +220,7 @@ object AniVortexApi {
 
         // 2. key pair + certificate
         val keyPair = generateKeyPair()
-        val certB64 = selfSignedCert(keyPair) ?: return null
+        val certB64 = buildLeafCertificate(keyPair) ?: return null
 
         // 3. proof message: sha256 of the raw challenge bytes, base64url
         val challengeBytes = b64urlDecodeOrNull(challengeString) ?: return null
