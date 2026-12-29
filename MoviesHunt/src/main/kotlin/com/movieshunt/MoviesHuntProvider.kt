@@ -175,12 +175,14 @@ class MoviesHuntProvider : MainAPI() {
                 Regex("""(?i)\bseason\s*\d+""").containsMatchIn(rawTitle)
 
         /**
-         * Normalize a download host url to the live domain of its family
-         * before it is handed to the extractors:
-         *  - hubcloud.<any tld>            -> hubcloud.mov
-         *  - hubdrive.<any tld>            -> hubdrive.blog
-         *  - new<N>.filepress.<any tld>    -> new6.filepress.lat
+         * Route the known dead front domains to the live domain of the same
+         * family before the url is handed to the extractors:
+         *  - hubcloud.foo        -> hubcloud.mov
+         *  - hubdrive.lat        -> hubdrive.blog
+         *  - new2.filepress.cloud / new1.filepress.skin -> new6.filepress.lat
          *  - the referrer shortener front around vcloud links is unwrapped
+         * Exact host matches only - a new unknown domain must reach its own
+         * extractor untouched, never be rewritten.
          */
         fun normalizeDownloadUrl(href: String): String {
             var url = href.trim()
@@ -191,11 +193,10 @@ class MoviesHuntProvider : MainAPI() {
                     url = runCatching { java.net.URLDecoder.decode(url, "UTF-8") }.getOrDefault(url)
                 }
             }
-            url = Regex("""(?i)^(?:https?://)?hubcloud\.[a-z]+""").replaceFirst(url, "https://hubcloud.mov")
-            url = Regex("""(?i)^(?:https?://)?hubdrive\.[a-z]+""").replaceFirst(url, "https://hubdrive.blog")
-            // every numbered filepress front rotates; route them all to the
-            // current deployment
-            url = Regex("""(?i)^(?:https?://)?new\d*\.filepress\.[a-z]+""").replaceFirst(url, "https://new6.filepress.lat")
+            url = Regex("""(?i)^https?://hubcloud\.foo/""").replaceFirst(url, "https://hubcloud.mov/")
+            url = Regex("""(?i)^https?://hubdrive\.lat/""").replaceFirst(url, "https://hubdrive.blog/")
+            url = Regex("""(?i)^https?://new2\.filepress\.cloud/""").replaceFirst(url, "https://new6.filepress.lat/")
+            url = Regex("""(?i)^https?://new1\.filepress\.skin/""").replaceFirst(url, "https://new6.filepress.lat/")
             return url
         }
     }
