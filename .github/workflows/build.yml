@@ -49,6 +49,7 @@ jobs:
           ./gradlew CineVood:make
           ./gradlew MoviesDrive:make
           ./gradlew MultiMovies:make
+          ./gradlew MoviesHunt:make
           ./gradlew makePluginsJson
           mkdir -p build
           cp Mlsbd/build/*.cs3 build/
@@ -69,6 +70,7 @@ jobs:
           cp CineVood/build/*.cs3 build/
           cp MoviesDrive/build/*.cs3 build/
           cp MultiMovies/build/*.cs3 build/
+          cp MoviesHunt/build/*.cs3 build/
           echo '{
             "name": "FlixVerse",
             "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/assets/icons/transparency.png",
