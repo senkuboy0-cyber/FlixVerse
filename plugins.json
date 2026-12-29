@@ -320,6 +320,27 @@
         "fileHash": "sha256-f94a778f496515f7aeeb1aae23cc700366b4f018965b259e4c63f26e11d4f6de"
     },
     {
+        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/MoviesDrive.cs3",
+        "status": 1,
+        "version": 1,
+        "name": "MoviesDrive",
+        "internalName": "MoviesDrive",
+        "authors": [
+            "senkuboy0-cyber"
+        ],
+        "description": "MoviesDrive Movies and Series (all qualities, TMDB artwork + episode info)",
+        "fileSize": 146824,
+        "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
+        "language": "hi",
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/MoviesDrive/icon.png",
+        "apiVersion": 1,
+        "fileHash": "sha256-c89d6989e0cf82d63b4e446c14609d91cc8b0e98577bd75bf05ab13b36ba4462"
+    },
+    {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/OttBangla.cs3",
         "status": 1,
         "version": 4,
