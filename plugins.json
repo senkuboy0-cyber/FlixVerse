@@ -322,14 +322,14 @@
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/MoviesHunt.cs3",
         "status": 1,
-        "version": 2,
+        "version": 3,
         "name": "MoviesHunt",
         "internalName": "MoviesHunt",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "MoviesHunt Movies and Series (all qualities, watch online, TMDB artwork + episode info)",
-        "fileSize": 140446,
+        "fileSize": 140458,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
         "language": "hi",
         "tvTypes": [
@@ -338,7 +338,7 @@
         ],
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/MoviesHunt/icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-29e81c79add583db078e0715d8ec160578ecbe1be07d9c9b0da5dac9c9aec16e"
+        "fileHash": "sha256-7dd936e9b18c3076c380b53e812634ca7b238882f1270198ba2dce74115d33c9"
     },
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/MultiMovies.cs3",
