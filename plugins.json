@@ -105,27 +105,6 @@
         "fileHash": "sha256-4c88855b4cc274098577b39503280c29e36734828a36619135e03186f4ac3654"
     },
     {
-        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/FlixHub.cs3",
-        "status": 1,
-        "version": 2,
-        "name": "FlixHub",
-        "internalName": "FlixHub",
-        "authors": [
-            "senkuboy0-cyber"
-        ],
-        "description": "FlixHub movies, series and K-dramas (flixhub.us catalog, multi-server streams)",
-        "fileSize": 103722,
-        "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
-        "language": "hi",
-        "tvTypes": [
-            "Movie",
-            "TvSeries"
-        ],
-        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/FlixHub/icon.png",
-        "apiVersion": 1,
-        "fileHash": "sha256-47c030730439365bbd2ac37f2a5c1ea25b0b10e21df35db11a47236677175a3b"
-    },
-    {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/FourKHDHub.cs3",
         "status": 1,
         "version": 8,
@@ -402,26 +381,5 @@
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/PvrPlay/icon.png",
         "apiVersion": 1,
         "fileHash": "sha256-1b0bb083bd27d6f5e0a48998b1da1a88d878497790863aa8e9aade3279bcea47"
-    },
-    {
-        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/ZXCStream.cs3",
-        "status": 1,
-        "version": 4,
-        "name": "ZXCStream",
-        "internalName": "ZXCStream",
-        "authors": [
-            "senkuboy0-cyber"
-        ],
-        "description": "ZXCStream movies and series (TMDB catalog, 6 backup servers)",
-        "fileSize": 109174,
-        "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
-        "language": "hi",
-        "tvTypes": [
-            "Movie",
-            "TvSeries"
-        ],
-        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/ZXCStream/icon.png",
-        "apiVersion": 1,
-        "fileHash": "sha256-d71d48c380ee96773b748eb11c9dd5b785cf8e970158bc8de984602d73da6518"
     }
 ]
