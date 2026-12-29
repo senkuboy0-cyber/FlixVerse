@@ -67,14 +67,14 @@
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/CineVood.cs3",
         "status": 1,
-        "version": 3,
+        "version": 4,
         "name": "CineVood",
         "internalName": "CineVood",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "CineVood Movies and Series (all qualities, TMDB artwork + episode info)",
-        "fileSize": 140866,
+        "fileSize": 181507,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
         "language": "hi",
         "tvTypes": [
@@ -83,7 +83,7 @@
         ],
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/CineVood/icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-ace8e11e28681e89ba413a10c145c542dd445b96c5e3f83840833efd13d5c7c6"
+        "fileHash": "sha256-0b2d72c7341643bbbc216691bea944cac1d372175078414a774197a4317ba452"
     },
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/Einthusan.cs3",
@@ -152,14 +152,14 @@
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/HDHub4u.cs3",
         "status": 1,
-        "version": 17,
+        "version": 18,
         "name": "HDHub4u",
         "internalName": "HDHub4u",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "HDHub4u Movies and Series (all qualities, TMDB artwork and description, HubCloud/HubDrive/HubCdn/Gofile/Vidaraa servers)",
-        "fileSize": 249393,
+        "fileSize": 290182,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
         "language": "hi",
         "tvTypes": [
@@ -168,7 +168,7 @@
         ],
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/HDHub4u/icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-b16243f2b9b19293060b73ab64cc49ea5b3078fb9d9f42d0e04dc34c72b5074f"
+        "fileHash": "sha256-0a8d214a4aa13a131e731e5d5c7f0a18a670058e9662961b13f6cfc9d1f70c4b"
     },
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/HDPlay4u.cs3",
@@ -215,14 +215,14 @@
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/Mlsbd.cs3",
         "status": 1,
-        "version": 6,
+        "version": 7,
         "name": "Mlsbd",
         "internalName": "Mlsbd",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "MLSBD Provider for Movies and TV Series",
-        "fileSize": 112362,
+        "fileSize": 153170,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
         "language": "hi",
         "tvTypes": [
@@ -234,7 +234,7 @@
         ],
         "iconUrl": "https://mlsbd.co/wp-content/uploads/2020/09/mlsbd-icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-cfa8e62ac5db46363d627464559ed8bed2f6f075661225efe0891bc68fcd1159"
+        "fileHash": "sha256-8e79300fb33db3705945d268d832d22a45aa547b7567b02c03318c002a19c2ac"
     },
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/MovieBox.cs3",
@@ -260,14 +260,14 @@
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/MovieDokan.cs3",
         "status": 1,
-        "version": 8,
+        "version": 9,
         "name": "MovieDokan",
         "internalName": "MovieDokan",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "MovieDokan Provider for Movies and TV Series (DL Dokan multi-server streams and downloads)",
-        "fileSize": 150673,
+        "fileSize": 190821,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
         "language": "bn",
         "tvTypes": [
@@ -276,7 +276,7 @@
         ],
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/MovieDokan/icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-9a025a94f1463c437f06b574b7538f4c21c9ea30111ae89153fac38ea6ef726e"
+        "fileHash": "sha256-7f0011f4668c34e5cbb9962a7d98f2cb945d478577687097c9fe4af57a7c378c"
     },
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/MovieLinkBD.cs3",
@@ -303,14 +303,14 @@
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/Movies4u.cs3",
         "status": 1,
-        "version": 5,
+        "version": 6,
         "name": "Movies4u",
         "internalName": "Movies4u",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "Movies4u Movies and Series (all qualities, TMDB artwork + episode info)",
-        "fileSize": 141800,
+        "fileSize": 184056,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
         "language": "hi",
         "tvTypes": [
@@ -319,19 +319,19 @@
         ],
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/Movies4u/icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-f94a778f496515f7aeeb1aae23cc700366b4f018965b259e4c63f26e11d4f6de"
+        "fileHash": "sha256-c68e5be076a96e0808b4cb0cfd8721418dd8d429cf5d35dda770b4436bb0b2e1"
     },
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/MoviesDrive.cs3",
         "status": 1,
-        "version": 2,
+        "version": 3,
         "name": "MoviesDrive",
         "internalName": "MoviesDrive",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "MoviesDrive Movies and Series (all qualities, TMDB artwork + episode info)",
-        "fileSize": 148568,
+        "fileSize": 191357,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
         "language": "hi",
         "tvTypes": [
@@ -340,19 +340,19 @@
         ],
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/MoviesDrive/icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-fd5061661c1ee7dfcc513d0d09328e782f27170e919a08895f1574438c13730d"
+        "fileHash": "sha256-3e48e1b8b9c2d1317013f182da6c9c2e4b8bdcbe8fc37afd05ed4cbfb9f816cb"
     },
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/MoviesHunt.cs3",
         "status": 1,
-        "version": 3,
+        "version": 4,
         "name": "MoviesHunt",
         "internalName": "MoviesHunt",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "MoviesHunt Movies and Series (all qualities, watch online, TMDB artwork + episode info)",
-        "fileSize": 140458,
+        "fileSize": 182344,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
         "language": "hi",
         "tvTypes": [
@@ -361,7 +361,7 @@
         ],
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/MoviesHunt/icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-7dd936e9b18c3076c380b53e812634ca7b238882f1270198ba2dce74115d33c9"
+        "fileHash": "sha256-9a5aa93c67db61d901d43679c545d3d733217eeb23a1a59b99e8833bd874b6a1"
     },
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/MultiMovies.cs3",
