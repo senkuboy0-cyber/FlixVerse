@@ -70,12 +70,6 @@ class MoviesDriveProvider : MainAPI() {
         /** the hubcloud file search that some older posts link instead of archives */
         private const val RECOVER_API = "https://hubcloud.mov/drive/search-recover.php"
 
-        /** the category whose [18+] posts are flagged as NSFW */
-        private const val KD_DRAMA = "category/k-drama/"
-
-        /** the category string the search api reports for those posts */
-        private const val KD_CATEGORY = "K Drama"
-
         /** hosts a download/watch button can point at that this plugin can play */
         private val TARGET_HOST = Regex(
             """(?i)(mdrive\.lol|hubcloud\.|hubdrive\.|gdflix|gdlink\.|filebee\.|filepress\.|drivebot""" +
@@ -293,8 +287,7 @@ class MoviesDriveProvider : MainAPI() {
             else -> "$mainUrl/${request.data}page/$page/"
         }
         val doc = app.get(url, headers = headers).document
-        val nsfw = request.data == KD_DRAMA
-        val items = doc.select("a:has(div.poster-card)").mapNotNull { it.toCard(nsfw) }
+        val items = doc.select("a:has(div.poster-card)").mapNotNull { it.toCard() }
         // the numbered pagination bar links the next page only while it exists
         val hasMore = items.isNotEmpty() &&
             doc.selectFirst("nav.pagination a[href*='/page/${page + 1}/']") != null
@@ -320,7 +313,7 @@ class MoviesDriveProvider : MainAPI() {
     }
 
     /** mainpage card (the a wraps div.poster-card) */
-    private fun Element.toCard(nsfw: Boolean): SearchResponse? {
+    private fun Element.toCard(): SearchResponse? {
         val href = fixUrlNull(attr("href")) ?: return null
         val img = selectFirst("img")
         val rawTitle = selectFirst(".poster-title")?.text()?.trim()?.ifBlank { null }
@@ -330,7 +323,7 @@ class MoviesDriveProvider : MainAPI() {
         val poster = upscalePoster(img?.attr("src")?.ifBlank { null } ?: img?.attr("data-src"))
         val year = Regex("""\b(\d{4})\b""").find(rawTitle)?.groupValues?.get(1)?.toIntOrNull()
         val quality = badge(selectFirst(".poster-quality")?.text()?.trim(), rawTitle)
-        return searchResponse(title, href, rawTitle, poster, year, quality, nsfw)
+        return searchResponse(title, href, rawTitle, poster, year, quality)
     }
 
     /** search api hit */
@@ -342,32 +335,26 @@ class MoviesDriveProvider : MainAPI() {
         val poster = upscalePoster(docc.postThumbnail)
         val year = Regex("""\b(\d{4})\b""").find(rawTitle)?.groupValues?.get(1)?.toIntOrNull()
         val quality = badge(null, rawTitle)
-        // NSFW only inside the K-Drama category, never anywhere else
-        val adult = docc.category.orEmpty().any { it.equals(KD_CATEGORY, true) } &&
-            rawTitle.contains("[18+]")
-        return searchResponse(title, href, rawTitle, poster, year, quality, adult)
+        return searchResponse(title, href, rawTitle, poster, year, quality)
     }
 
-    /** one card result: series cards use the series constructor, [18+] cards inside the K-Drama category are NSFW */
+    /** one card result: series cards use the series constructor */
     private fun searchResponse(
         title: String,
         href: String,
         rawTitle: String,
         poster: String?,
         year: Int?,
-        quality: SearchQuality?,
-        nsfw: Boolean
+        quality: SearchQuality?
     ): SearchResponse {
-        val adult = nsfw && rawTitle.contains("[18+]")
-        val series = !adult && isSeriesPost(href, rawTitle)
-        return if (series) {
+        return if (isSeriesPost(href, rawTitle)) {
             newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
                 this.posterUrl = poster
                 this.year = year
                 this.quality = quality
             }
         } else {
-            newMovieSearchResponse(title, href, if (adult) TvType.NSFW else TvType.Movie) {
+            newMovieSearchResponse(title, href, TvType.Movie) {
                 this.posterUrl = poster
                 this.year = year
                 this.quality = quality
@@ -402,8 +389,12 @@ class MoviesDriveProvider : MainAPI() {
         val siteRated = infoRated(info)
         val plot = storyline(doc)
         val poster = upscalePoster(doc.selectFirst("img[src*=image.tmdb.org]")?.attr("abs:src"))
-        val recs = doc.select("ul.recent-posts li a[href]").mapNotNull { it.toRec() }
-            .filter { it.url != url }
+        // recommendations: the sidebar links carry no poster urls, so each
+        // one is resolved through TMDB (poster language order en -> hi ->
+        // bn -> no language -> any)
+        val recs = doc.select("ul.recent-posts li a[href]").mapNotNull { it.toRecData() }
+            .filter { it.href != url }
+            .amap { it.toRecResponse() }
 
         // watch-online embed: one link for the whole post; per-episode urls
         // are derived from it below (the embed resolves s-XX/ep-YY itself)
@@ -616,16 +607,43 @@ class MoviesDriveProvider : MainAPI() {
         return null
     }
 
-    /** sidebar recommendation (title only) */
-    private fun Element.toRec(): SearchResponse? {
+    /** sidebar recommendation raw data (the site links carry no poster urls) */
+    private class RecEntry(
+        val title: String,
+        val href: String,
+        val year: Int?,
+        val series: Boolean
+    )
+
+    private fun Element.toRecData(): RecEntry? {
         val href = fixUrlNull(attr("href")) ?: return null
         val rawTitle = text().trim().ifBlank { return null }
-        val title = displayTitle(rawTitle)
-        val year = Regex("""\b(\d{4})\b""").find(rawTitle)?.groupValues?.get(1)?.toIntOrNull()
-        return if (isSeriesPost(href, rawTitle)) {
-            newTvSeriesSearchResponse(title, href, TvType.TvSeries) { this.year = year }
+        return RecEntry(
+            displayTitle(rawTitle),
+            href,
+            Regex("""\b(\d{4})\b""").find(rawTitle)?.groupValues?.get(1)?.toIntOrNull(),
+            isSeriesPost(href, rawTitle)
+        )
+    }
+
+    /**
+     * One recommendation card with its TMDB poster (the sidebar itself has
+     * no images). Artwork failures simply leave the card without a poster.
+     */
+    private suspend fun RecEntry.toRecResponse(): SearchResponse {
+        val art = runCatching {
+            Tmdb.resolve(null, null, title, year, isMovie = !series)
+        }.getOrNull()
+        return if (series) {
+            newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
+                this.year = year
+                this.posterUrl = art?.poster
+            }
         } else {
-            newMovieSearchResponse(title, href, TvType.Movie) { this.year = year }
+            newMovieSearchResponse(title, href, TvType.Movie) {
+                this.year = year
+                this.posterUrl = art?.poster
+            }
         }
     }
 
@@ -831,6 +849,7 @@ data class TmdbSearchItem(
 data class TmdbImagesResponse(
     val logos: List<TmdbImageItem>? = null,
     val backdrops: List<TmdbImageItem>? = null,
+    val posters: List<TmdbImageItem>? = null,
 )
 
 @JsonIgnoreProperties(ignoreUnknown = true)
@@ -926,7 +945,9 @@ data class TmdbEpisodeMeta(
  * site's own title (see [MoviesDriveProvider.displayTitle]).
  *
  * Backdrop language order: no language -> en -> hi -> bn -> any. Logo:
- * en -> no language -> hi -> bn -> any. SVG logos are never used.
+ * en -> no language -> hi -> bn -> any. Poster: en -> hi -> bn -> no
+ * language -> any (the recommendations have no site poster, TMDB is their
+ * only source). SVG images are never used.
  * Age rating: US certification first, then IN, then any.
  */
 object Tmdb {
@@ -1016,7 +1037,8 @@ object Tmdb {
                 id.first,
                 pickImage(details.images?.backdrops, nullsFirst = true),
                 pickImage(details.images?.logos, nullsFirst = false),
-                details.posterPath?.takeIf { it.isNotBlank() }?.let { "$IMG$it" },
+                pickPoster(details.images?.posters)
+                    ?: details.posterPath?.takeIf { it.isNotBlank() }?.let { "$IMG$it" },
                 details.overview?.trim()?.takeIf { it.isNotBlank() },
                 (details.releaseDate ?: details.firstAirDate)?.take(4)?.toIntOrNull(),
                 certification(details, id.second == "movie")
@@ -1137,6 +1159,21 @@ object Tmdb {
                 ?: exact.firstOrNull { (it.year() ?: 0).let { r -> kotlin.math.abs(r - y) <= 1 } }?.id
         } ?: exact.singleOrNull()?.id
         return id?.let { it to kind }
+    }
+
+    /**
+     * Poster language order: en -> hi -> bn -> no language -> any one.
+     * The sidebar recommendations have no site poster, so TMDB is their
+     * only source. SVG files are never used.
+     */
+    private fun pickPoster(list: List<TmdbImageItem>?): String? {
+        val items = list.orEmpty()
+            .filter { !it.filePath.isNullOrBlank() && !it.filePath.endsWith(".svg", true) }
+        if (items.isEmpty()) return null
+        val order = listOf("en", "hi", "bn", null)
+        val chosen = order.firstNotNullOfOrNull { l -> items.firstOrNull { it.iso6391 == l } }
+            ?: items.first()
+        return chosen.filePath?.let { "$IMG$it" }
     }
 
     /** language priority: backdrop null->en->hi->bn->any, logo en->null->hi->bn->any; never svg */
