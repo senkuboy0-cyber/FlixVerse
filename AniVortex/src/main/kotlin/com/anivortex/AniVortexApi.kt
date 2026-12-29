@@ -475,7 +475,9 @@ object AniVortexApi {
         val episodeNumber: Int,
         val title: String?,
         val description: String?,
-        val thumbnailUrl: String?
+        val thumbnailUrl: String?,
+        /** the episode has playable servers - false marks an announced-but-unreleased slot */
+        val hasServers: Boolean = false
     )
 
     /** every episode of a season (walks the cursor pagination) */
@@ -498,7 +500,8 @@ object AniVortexApi {
                         e.optInt("episode_number"),
                         e.optString("title").takeIf { it.isNotBlank() },
                         e.optString("description").takeIf { it.isNotBlank() },
-                        e.optString("thumbnail_url").takeIf { it.isNotBlank() }
+                        e.optString("thumbnail_url").takeIf { it.isNotBlank() },
+                        (e.optJSONArray("available_servers")?.length() ?: 0) > 0
                     )
                 )
             }

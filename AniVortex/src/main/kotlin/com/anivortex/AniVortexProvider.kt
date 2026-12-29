@@ -7,6 +7,9 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.URLEncoder
 
 /** what the provider hands from load() to loadLinks() */
 data class AniVortexPlayData(
@@ -173,49 +176,53 @@ class AniVortexProvider : MainAPI() {
             ActorData(Actor(c.name, c.profileUrl), roleString = c.character)
         }
 
-        // TMDB enrichment: artwork (poster / backdrop / logo), overview,
-        // age rating, genres, actors, rating
+        // TMDB enrichment: artwork (backdrop / logo / poster fallback),
+        // overview, age rating, rating, duration
         val isSeries = detail.contentType == "anime" || detail.contentType == "series"
-        val tmdb = AniVortexTmdb.fetchMetadata(
-            title, detail.originalTitle, detail.year, isMovie = !isSeries
-        )
+        val tmdb = Tmdb.resolve(title, detail.year, isMovie = !isSeries)
 
-        val poster = detail.posterUrl ?: tmdb.posterUrl
-        val backdrop = detail.backdropUrl ?: tmdb.backdropUrl
-        val plot = tmdb.overview ?: detail.overview
-        val genres = (detail.genres.ifEmpty { tmdb.genres.orEmpty() }).takeIf { it.isNotEmpty() }
-        val contentRating = tmdb.contentRating ?: if (detail.isAdult) "18+" else null
-        val finalScore = tmdb.rating?.let { Score.from10(it) } ?: score
-        val finalActors = actors.ifEmpty { tmdb.actors.orEmpty() }
+        val poster = detail.posterUrl ?: tmdb?.poster
+        val backdrop = detail.backdropUrl ?: tmdb?.backdrop
+        val plot = tmdb?.overview ?: detail.overview
+        val contentRating = tmdb?.certification ?: if (detail.isAdult) "18+" else null
+        val finalScore = tmdb?.rating?.let { Score.from10(it) } ?: score
 
         val seasons = if (isSeries) AniVortexApi.watch(id) else emptyList()
 
         return if (isSeries && seasons.isNotEmpty()) {
-            // every season's episodes (each season walks its cursor pages)
+            // every season's episodes, each season's released episodes only
+            // (the api lists announced-but-unreleased slots with empty
+            // available_servers; a season with none of them released keeps
+            // everything so the series is never empty)
             val episodes = seasons.sortedBy { it.seasonNumber }.flatMap { season ->
-                AniVortexApi.allEpisodes(season.id)
-                    .sortedBy { it.episodeNumber }
-                    .mapNotNull { ep ->
-                        newEpisode(AniVortexPlayData(id, ep.id, isMovie = false).toJson()) {
-                            this.season = ep.seasonNumber
-                            this.episode = ep.episodeNumber
-                            this.name = ep.title
-                            this.description = ep.description
-                            this.posterUrl = ep.thumbnailUrl
-                        }
+                val siteEps = AniVortexApi.allEpisodes(season.id)
+                val shown = siteEps.filter { it.hasServers }.ifEmpty { siteEps }
+                val seasonNumber = season.seasonNumber
+                // TMDB episode metadata (title / description / air date / still)
+                val tmdbEps = tmdb?.id?.let { Tmdb.episodes(it, shown.map { it.seasonNumber }.distinct()) } ?: emptyMap()
+                shown.sortedBy { it.episodeNumber }.mapNotNull { ep ->
+                    val meta = tmdbEps[seasonNumber to ep.episodeNumber]
+                    newEpisode(AniVortexPlayData(id, ep.id, isMovie = false).toJson()) {
+                        this.season = ep.seasonNumber
+                        this.episode = ep.episodeNumber
+                        this.name = meta?.name ?: ep.title
+                        this.description = meta?.description ?: ep.description
+                        this.posterUrl = ep.thumbnailUrl ?: meta?.still
+                        meta?.airDate?.let { addDate(it) }
                     }
+                }
             }
             val type = if (detail.contentType == "anime") TvType.Anime else TvType.TvSeries
             newTvSeriesLoadResponse(title, url, type, episodes) {
                 this.posterUrl = poster
                 this.backgroundPosterUrl = backdrop
-                this.logoUrl = tmdb.logoUrl
+                this.logoUrl = tmdb?.logo
                 this.year = detail.year
                 this.plot = plot
                 this.score = finalScore
-                this.tags = genres
-                this.actors = finalActors
-                this.duration = tmdb.duration
+                this.tags = detail.genres.takeIf { it.isNotEmpty() }
+                this.actors = actors.takeIf { it.isNotEmpty() }
+                this.duration = tmdb?.duration
                 this.recommendations = recs
                 this.contentRating = contentRating
             }
@@ -224,13 +231,13 @@ class AniVortexProvider : MainAPI() {
             newMovieLoadResponse(title, url, type, AniVortexPlayData(id, isMovie = true).toJson()) {
                 this.posterUrl = poster
                 this.backgroundPosterUrl = backdrop
-                this.logoUrl = tmdb.logoUrl
+                this.logoUrl = tmdb?.logo
                 this.year = detail.year
                 this.plot = plot
                 this.score = finalScore
-                this.tags = genres
-                this.actors = finalActors
-                this.duration = tmdb.duration
+                this.tags = detail.genres.takeIf { it.isNotEmpty() }
+                this.actors = actors.takeIf { it.isNotEmpty() }
+                this.duration = tmdb?.duration
                 this.recommendations = recs
                 this.contentRating = contentRating
             }
@@ -296,5 +303,210 @@ class AniVortexProvider : MainAPI() {
             runCatching { subtitleCallback(SubtitleFile(lang, subtitle.url)) }
         }
         return true
+    }
+
+    // ─────────────────────────────────────────────────────────────
+    // TMDB enrichment (same file, per the extension's layout).
+    //
+    // Search rules:
+    //  1. Search with the year (primary_release_year / first_air_date_year);
+    //     when nothing comes back, search again with the name only.
+    //  2. Only results whose name matches the title exactly (case ignored,
+    //     accents folded) are accepted - a year match alone is never enough.
+    //  3. Pick from the exact-name results:
+    //     exact year -> within +/- 1 year -> a single exact-name result ->
+    //     nothing.
+    //
+    // Backdrop language order: null -> en -> hi -> bn -> any.
+    // Logo: en -> null -> hi -> bn -> any. SVG logos are never used.
+    // ─────────────────────────────────────────────────────────────
+
+    private object Tmdb {
+        private const val API = "https://api.tmdb.org/3"
+        private const val KEY = "1865f43a0549ca50d341dd9ab8b29f49"
+        private const val IMG = "https://image.tmdb.org/t/p/original"
+
+        /** what TMDB adds to the details page */
+        data class Metadata(
+            val id: Int,
+            val backdrop: String?,
+            val logo: String?,
+            val poster: String?,
+            val overview: String?,
+            val rating: Double?,
+            val duration: Int?,
+            val certification: String?
+        )
+
+        /** what TMDB adds to one episode */
+        data class EpisodeMeta(
+            val name: String?,
+            val description: String?,
+            val still: String?,
+            val airDate: String?
+        )
+
+        /** comparison form: lowercase, single spaces, plain quotes, accents folded */
+        private fun norm(s: String?): String? {
+            val raw = s?.trim()?.replace(Regex("\\s+"), " ")
+                ?.replace('’', '\'')?.replace('‘', '\'')?.lowercase() ?: return null
+            return java.text.Normalizer.normalize(raw, java.text.Normalizer.Form.NFD)
+                .replace(Regex("\\p{Mn}+"), "")
+        }
+
+        private fun JSONObject.yearOf(): Int? =
+            (optString("release_date").ifBlank { optString("first_air_date") })
+                .take(4).toIntOrNull()
+
+        /** exact name match against title / name / original_title / original_name */
+        private fun JSONObject.sameName(query: String): Boolean {
+            val n = norm(query) ?: return false
+            return listOf("title", "name", "original_title", "original_name")
+                .any { norm(optString(it)) == n }
+        }
+
+        /** search results of one query, or null when the call failed */
+        private suspend fun search(query: String, year: Int?, type: String): List<JSONObject>? {
+            if (query.isBlank()) return null
+            val encoded = URLEncoder.encode(query, "UTF-8")
+            val yearParam = when {
+                year == null -> ""
+                type == "movie" -> "&primary_release_year=$year"
+                else -> "&first_air_date_year=$year"
+            }
+            val text = runCatching {
+                app.get("$API/search/$type?api_key=$KEY&query=$encoded$yearParam&include_adult=false").text
+            }.getOrNull() ?: return null
+            val results = runCatching { JSONObject(text).optJSONArray("results") }.getOrNull()
+            return (0 until (results?.length() ?: 0)).mapNotNull { results?.optJSONObject(it) }
+        }
+
+        /**
+         * Resolve one title with the strict search rules; null when TMDB
+         * has no acceptable match.
+         */
+        suspend fun resolve(title: String, year: Int?, isMovie: Boolean): Metadata? {
+            return try {
+                val type = if (isMovie) "movie" else "tv"
+                // step 1: with the year first, then the name only
+                var results = search(title, year, type).orEmpty()
+                if (results.isEmpty()) results = search(title, null, type).orEmpty()
+
+                // step 2: exact name filter (mandatory)
+                val exact = results.filter { it.sameName(title) }
+                if (exact.isEmpty()) return null
+
+                // step 3: the year ladder
+                val pick = when {
+                    year == null -> exact.singleOrNull()
+                    else -> exact.firstOrNull { it.yearOf() == year }
+                        ?: exact.firstOrNull { (it.yearOf() ?: 0).let { r -> kotlin.math.abs(r - year) <= 1 } }
+                        ?: exact.singleOrNull()
+                } ?: return null
+
+                val id = pick.optInt("id", 0)
+                if (id <= 0) return null
+                fetchDetails(id, type)
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        /** details + images + ratings; backdrop/logo by language order, never svg */
+        private suspend fun fetchDetails(id: Int, type: String): Metadata? {
+            val ratingsPart = if (type == "movie") "release_dates" else "content_ratings"
+            val text = runCatching {
+                app.get(
+                    "$API/$type/$id?api_key=$KEY&append_to_response=images,$ratingsPart" +
+                        "&include_image_language=en,hi,bn,null"
+                ).text
+            }.getOrNull() ?: return null
+            val root = runCatching { JSONObject(text) }.getOrNull() ?: return null
+
+            val images = root.optJSONObject("images")
+            val backdrop = pickImage(images?.optJSONArray("backdrops"), nullsFirst = true)
+            val logo = pickImage(images?.optJSONArray("logos"), nullsFirst = false)
+            val poster = root.optString("poster_path").takeIf { it.isNotBlank() }?.let { "$IMG$it" }
+
+            val certification = if (type == "movie") {
+                root.optJSONObject("release_dates")?.optJSONArray("results")?.let { arr ->
+                    (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+                }.orEmpty().let { list ->
+                    (list.firstOrNull { it.optString("iso_3166_1") == "US" }
+                        ?: list.firstOrNull { it.optString("iso_3166_1") == "IN" })
+                        ?.optJSONArray("release_dates")?.optJSONObject(0)
+                        ?.optString("certification")?.takeIf { it.isNotBlank() }
+                }
+            } else {
+                root.optJSONObject("content_ratings")?.optJSONArray("results")?.let { arr ->
+                    (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+                }.orEmpty().let { list ->
+                    (list.firstOrNull { it.optString("iso_3166_1") == "US" }
+                        ?: list.firstOrNull { it.optString("iso_3166_1") == "IN" })
+                        ?.optString("rating")?.takeIf { it.isNotBlank() }
+                }
+            }
+
+            val duration = root.optInt("runtime").takeIf { it > 0 }
+                ?: root.optJSONArray("episode_run_time")?.optInt(0)?.takeIf { it > 0 }
+
+            return Metadata(
+                id,
+                backdrop,
+                logo,
+                poster,
+                root.optString("overview").takeIf { it.isNotBlank() },
+                root.optDouble("vote_average").takeIf { !it.isNaN() && it > 0 },
+                duration,
+                certification
+            )
+        }
+
+        /**
+         * One image entry by language priority. Backdrop: null -> en -> hi ->
+         * bn -> any; logo: en -> null -> hi -> bn -> any. SVGs are skipped.
+         */
+        private fun pickImage(list: JSONArray?, nullsFirst: Boolean): String? {
+            list ?: return null
+            val items = (0 until list.length()).mapNotNull { list.optJSONObject(it) }
+                .filter { it.optString("file_path").isNotBlank() && !it.optString("file_path").endsWith(".svg", true) }
+            if (items.isEmpty()) return null
+            val order = if (nullsFirst) listOf(null, "en", "hi", "bn") else listOf("en", null, "hi", "bn")
+            val chosen = order.firstNotNullOfOrNull { l -> items.firstOrNull { l == null || it.optString("iso_639_1") == l } }
+                ?: items.first()
+            return chosen.optString("file_path").takeIf { it.isNotBlank() }?.let { "$IMG$it" }
+        }
+
+        /**
+         * Episode title / description / still / air date keyed by
+         * (season, episode). Only the seasons the site lists are fetched.
+         */
+        suspend fun episodes(tvId: Int, seasons: List<Int>): Map<Pair<Int, Int>, EpisodeMeta> {
+            if (seasons.isEmpty()) return emptyMap()
+            return try {
+                val map = HashMap<Pair<Int, Int>, EpisodeMeta>()
+                seasons.distinct().forEach { s ->
+                    val text = runCatching {
+                        app.get("$API/tv/$tvId/season/$s?api_key=$KEY").text
+                    }.getOrNull() ?: return@forEach
+                    val eps = runCatching { JSONObject(text).optJSONArray("episodes") }.getOrNull()
+                        ?: return@forEach
+                    for (i in 0 until eps.length()) {
+                        val e = eps.optJSONObject(i) ?: continue
+                        val n = e.optInt("episode_number", -1)
+                        if (n <= 0) continue
+                        map[s to n] = EpisodeMeta(
+                            e.optString("name").takeIf { it.isNotBlank() },
+                            e.optString("overview").takeIf { it.isNotBlank() },
+                            e.optString("still_path").takeIf { it.isNotBlank() }?.let { "$IMG$it" },
+                            e.optString("air_date").takeIf { it.isNotBlank() }
+                        )
+                    }
+                }
+                map
+            } catch (_: Exception) {
+                emptyMap()
+            }
+        }
     }
 }
