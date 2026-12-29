@@ -21,8 +21,8 @@ class MoviesHuntPlugin : Plugin() {
         registerExtractorAPI(GdLink())         // gdlink.dev (same file page engine)
         registerExtractorAPI(DriveBot())       // drivebot.* mirrors
         registerExtractorAPI(GoFile())         // gofile.io (hubcloud box button)
-        registerExtractorAPI(FilepressBase())  // filepress.* SPA file pages
-        registerExtractorAPI(FileBeeBase())    // filebee.* (same SPA platform)
+        registerExtractorAPI(Filepress())      // filepress.* SPA file pages
+        registerExtractorAPI(Filebee())        // filebee.* (same SPA platform)
         registerExtractorAPI(Fastxyz())        // fastxyz.in (MediaFire front)
 
         // Watch-online player of the site's embeds

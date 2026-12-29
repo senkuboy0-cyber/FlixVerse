@@ -20,7 +20,8 @@ class Movies4uPlugin : Plugin() {
         registerExtractorAPI(GdLink())         // gdlink.dev (same GDFlix engine)
         registerExtractorAPI(DriveBot())       // drivebot.* mirrors (GDFlix drivebot button)
         registerExtractorAPI(GoFile())         // gofile.io (HubCloud box button)
-        registerExtractorAPI(FileBeeBase())    // filebee.* (Filepress SPA platform)
+        registerExtractorAPI(Filepress())      // filepress.* (Filepress SPA platform)
+        registerExtractorAPI(Filebee())        // filebee.* (same SPA platform)
         registerExtractorAPI(Fastxyz())        // fastxyz.in (MediaFire front)
 
         // Watch-online iframe (PA player family, seal-protected stream) and

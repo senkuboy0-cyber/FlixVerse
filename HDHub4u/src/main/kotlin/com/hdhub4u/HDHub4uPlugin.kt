@@ -30,7 +30,7 @@ class HDHub4uPlugin : Plugin() {
         registerExtractorAPI(Gdbazar())     // gdbazar.* watch player streams
         registerExtractorAPI(Gdflix())      // gdflix.* file pages
         registerExtractorAPI(Filepress())   // filepress.* SPA files
-        registerExtractorAPI(FileBee())     // filebee.* (same platform)
+        registerExtractorAPI(Filebee())     // filebee.* (same platform)
         registerExtractorAPI(AdvTape())      // advtpe.com watch / player-2 (tape family)
         registerExtractorAPI(StreamWire())   // streamwire.net watch links (tape family)
         registerExtractorAPI(ShaveTape())    // shavetape.cash watch links (tape family)

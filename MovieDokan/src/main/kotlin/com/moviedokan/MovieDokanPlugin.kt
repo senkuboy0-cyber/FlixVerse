@@ -14,12 +14,12 @@ class MovieDokanPlugin : Plugin() {
         // all the logic; its mainUrl prefix routes every domain of the family
         // through loadExtractor (startsWith match, fuzzy>80 for subdomains),
         // so no per-domain wrapper classes are registered
-        registerExtractorAPI(FilepressBase())     // filepress.* (all TLDs + subdomains)
-        registerExtractorAPI(FileBeeBase())       // filebee.*
+        registerExtractorAPI(Filepress())         // filepress.* (all TLDs + subdomains)
+        registerExtractorAPI(Filebee())           // filebee.*
         registerExtractorAPI(BuzzHeavierBase())   // buzzheavier.*
         registerExtractorAPI(VikingFileBase())    // vikingfile.*
         registerExtractorAPI(GoFileBase())        // gofile.io
-        registerExtractorAPI(GdflixBase())        // gdflix.* (old fastdokan tickets hand out gdlink.dev 302s)
+        registerExtractorAPI(Gdflix())            // gdflix.* (old fastdokan tickets hand out gdlink.dev 302s)
         registerExtractorAPI(XCloudBase())        // xcloud* — every XCloud domain
     }
 }

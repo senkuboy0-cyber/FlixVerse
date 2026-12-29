@@ -478,7 +478,7 @@ suspend fun emitFilepress(
         val link = (json?.get("link") as? String)?.takeIf { it.startsWith("http") } ?: return
         val final = runCatching { resolveFinalUrl(unescapeHtml(link), "$DLDOKAN_BIZ/file/$token") }
             .getOrNull() ?: unescapeHtml(link)
-        FileBeeBase().getUrl(final, "$DLDOKAN_BIZ/file/$token", subtitleCallback, callback)
+        Filebee().getUrl(final, "$DLDOKAN_BIZ/file/$token", subtitleCallback, callback)
     }
 }
 

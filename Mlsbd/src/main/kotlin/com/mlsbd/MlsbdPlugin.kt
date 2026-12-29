@@ -10,21 +10,16 @@ class MlsbdPlugin : Plugin() {
         // Register the provider
         registerMainAPI(MlsbdProvider())
 
-        // Filepress - three mainUrl variants: subdomain wildcard, apex wildcard and a
-        // robust brand handle that also matches any TLD rotation (filepress.lat/.link/...)
-        registerExtractorAPI(Filepress())        // https://*.filepress.*
-        registerExtractorAPI(FilepressApex())    // https://filepress.*
-        registerExtractorAPI(FilepressHandle())  // filepress.*
+        // Filepress - one bare brand handle covers every subdomain and TLD rotation
+        registerExtractorAPI(Filepress())
 
         // Multicloudlinks - same three mainUrl variants
         registerExtractorAPI(Multicloudlinks())        // https://*.multicloudlinks.*
         registerExtractorAPI(MulticloudlinksApex())    // https://multicloudlinks.*
         registerExtractorAPI(MulticloudlinksHandle())  // multicloudlinks.*
 
-        // Gdflix - same three mainUrl variants
-        registerExtractorAPI(Gdflix())        // https://*.gdflix.*
-        registerExtractorAPI(GdflixApex())    // https://gdflix.*
-        registerExtractorAPI(GdflixHandle())  // gdflix.*
+        // Gdflix - one bare brand handle covers every subdomain and TLD rotation
+        registerExtractorAPI(Gdflix())
 
         // Gdxfiles - same three mainUrl variants
         registerExtractorAPI(Gdxfiles())        // https://*.gdxfiles.*
@@ -33,6 +28,5 @@ class MlsbdPlugin : Plugin() {
 
         // generic file-host mirrors still reachable from the site
         registerExtractorAPI(HubCloud())
-        registerExtractorAPI(GoflixSbs())
     }
 }

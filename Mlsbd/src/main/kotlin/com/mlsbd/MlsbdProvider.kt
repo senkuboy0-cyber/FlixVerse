@@ -96,7 +96,7 @@ class MlsbdProvider : MainAPI() {
 
     private val apiBase get() = "$mainUrl/wp-json/wp/v2/posts"
 
-    // --- Main Page Categories (WordPress category ids, verified live) ---
+    // --- Main Page Categories (WordPress category ids) ---
     override val mainPage = mainPageOf(
         "" to "Latest",
         "13" to "Bollywood",
@@ -548,12 +548,12 @@ class MlsbdProvider : MainAPI() {
             val doc = app.get(url).document
             when {
                 // GDFlix: bootstrap file list "Name : ..."
-                isGdflixPage(doc) -> {
-                    extractGdflixLinks(url, doc, subtitleCallback, callback)
+                doc.selectFirst("ul > li.list-group-item:containsOwn(Name)") != null -> {
+                    Gdflix().getUrl(url, url, subtitleCallback, callback)
                     true
                 }
                 // GdxFiles: every route carries a ?hash= token
-                isGdxFilesPage(doc) -> {
+                doc.selectFirst("a[href*=hash=]") != null -> {
                     extractGdxFilesLinks(url, doc, subtitleCallback, callback)
                     true
                 }
@@ -585,7 +585,7 @@ class MlsbdProvider : MainAPI() {
                             ).parsedSafe<Map<String, Any?>>()?.containsKey("status") == true
                         }.getOrDefault(false)
                         if (shaped) {
-                            FilepressHandle().getUrl(url, null, subtitleCallback, callback)
+                            Filepress().getUrl(url, null, subtitleCallback, callback)
                             true
                         } else false
                     }
