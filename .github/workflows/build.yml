@@ -49,6 +49,7 @@ jobs:
           ./gradlew Fibwatch:make
           ./gradlew Movies4u:make
           ./gradlew CineVood:make
+          ./gradlew MoviesDrive:make
           ./gradlew makePluginsJson
           mkdir -p build
           cp Mlsbd/build/*.cs3 build/
@@ -69,6 +70,7 @@ jobs:
           cp Fibwatch/build/*.cs3 build/
           cp Movies4u/build/*.cs3 build/
           cp CineVood/build/*.cs3 build/
+          cp MoviesDrive/build/*.cs3 build/
           echo '{
             "name": "FlixVerse",
             "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/assets/icons/transparency.png",
