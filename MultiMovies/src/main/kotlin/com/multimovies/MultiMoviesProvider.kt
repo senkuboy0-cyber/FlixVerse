@@ -212,15 +212,12 @@ class MultiMoviesProvider : MainAPI() {
                         val epDesc = card.selectFirst(".cinejoy-ep-desc")?.text()?.trim()
                         val epThumb = card.selectFirst("img.cinejoy-ep-img")?.attr("src")
                             ?: card.selectFirst("a.cinejoy-ep-thumb-link")?.attr("data-episode-backdrop")
-                        val epRuntime = card.selectFirst(".cinejoy-ep-badge-time")?.text()
-                            ?.let { Regex("""(\d+)""").find(it)?.groupValues?.get(1)?.toIntOrNull() }
                         newEpisode(EpisodeLink(watchUrl).toJson()) {
                             this.name = epTitle
                             this.season = season
                             this.episode = epNumber
                             this.description = epDesc
                             this.posterUrl = epThumb?.takeIf { it.isNotBlank() }
-                            this.runTime = epRuntime?.let { it * 60 }
                         }
                     }
                 }.getOrDefault(emptyList())
