@@ -177,9 +177,9 @@ class MoviesHuntProvider : MainAPI() {
         /**
          * Normalize a download host url to the live domain of its family
          * before it is handed to the extractors:
-         *  - hubcloud.<any tld>  -> hubcloud.mov
-         *  - hubdrive.<any tld>  -> hubdrive.blog
-         *  - new2.filepress.cloud -> new6.filepress.lat
+         *  - hubcloud.<any tld>            -> hubcloud.mov
+         *  - hubdrive.<any tld>            -> hubdrive.blog
+         *  - new<N>.filepress.<any tld>    -> new6.filepress.lat
          *  - the referrer shortener front around vcloud links is unwrapped
          */
         fun normalizeDownloadUrl(href: String): String {
@@ -193,7 +193,9 @@ class MoviesHuntProvider : MainAPI() {
             }
             url = Regex("""(?i)^(?:https?://)?hubcloud\.[a-z]+""").replaceFirst(url, "https://hubcloud.mov")
             url = Regex("""(?i)^(?:https?://)?hubdrive\.[a-z]+""").replaceFirst(url, "https://hubdrive.blog")
-            url = url.replace("new2.filepress.cloud", "new6.filepress.lat", ignoreCase = true)
+            // every numbered filepress front rotates; route them all to the
+            // current deployment
+            url = Regex("""(?i)^(?:https?://)?new\d*\.filepress\.[a-z]+""").replaceFirst(url, "https://new6.filepress.lat")
             return url
         }
     }

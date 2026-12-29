@@ -490,23 +490,32 @@ open class HubCloud : ExtractorApi() {
             genUrl?.let { app.get(it, headers = SITE_UA, referer = page.url) }
         }.getOrNull()
         if (generated != null) {
-            pageButtons(generated.document, seenUrls, callback)
+            pageButtons(generated.document, seenUrls, fileName, callback)
         }
         // older boxes can carry the buttons directly
-        pageButtons(page.document, seenUrls, callback)
+        pageButtons(page.document, seenUrls, fileName, callback)
     }
 
     /** hubcloud /drive/<id> and /video/<id>: page -> server button page. */
     private suspend fun drivePage(url: String, callback: (ExtractorLink) -> Unit) {
         val drivePage = app.get(url, headers = SITE_UA)
         val doc = drivePage.document
+        val fileName = doc.title() ?: ""
         val gamer = doc.selectFirst("a#download")?.attr("href")?.takeIf { it.startsWith("http") }
             ?: Regex("""var url\s*=\s*['"]([^'"]+)['"]""").find(doc.toString())?.groupValues?.get(1)
+            // /video/<id> pages hold the button page link in a plain anchor
+            // (no id, no var url) - take any gamerxyt/hubcloud.php href
+            ?: doc.select("a[href]").mapNotNull { a ->
+                a.attr("abs:href").ifBlank { a.attr("href") }
+            }.firstOrNull { href ->
+                href.startsWith("http") &&
+                    (href.contains("gamerxyt", true) || href.contains("hubcloud.php", true))
+            }
             // the old front domain keeps the next page in var url = atob(atob('...'))
             ?: extractDoubleAtob(doc.toString())
             ?: return
         val gamerPage = app.get(gamer, headers = SITE_UA, referer = drivePage.url)
-        pageButtons(gamerPage.document, HashSet(), callback)
+        pageButtons(gamerPage.document, HashSet(), gamerPage.document.title() ?: fileName, callback)
     }
 
     /** `var url = atob(atob('...'))` - the double-base64 link form of the old front domain */
@@ -521,11 +530,14 @@ open class HubCloud : ExtractorApi() {
 
     /**
      * The shared server-button loop (works for the button page and the box
-     * page - same button markup, same server families).
+     * page - same button markup, same server families). The page title is the
+     * file name of the download - every server emits it so the app gets the
+     * pixel quality ("720p" in the title) and the source label.
      */
     private suspend fun pageButtons(
         doc: org.jsoup.nodes.Document,
         seenUrls: MutableSet<String>,
+        fileName: String,
         callback: (ExtractorLink) -> Unit
     ) {
         // the button page hides the real pixeldrain url in JS: the static
@@ -561,27 +573,27 @@ open class HubCloud : ExtractorApi() {
 
                     // T3 = fast server: t3dl.php 302s to a signed R2 mkv
                     text.contains("T3", true) || href.contains("t3dl.php", true) ->
-                        t3(href, seenUrls, callback)
+                        t3(href, fileName, seenUrls, callback)
 
                     // Server : 10Gbps -> gpdl/google redirect chain -> direct url
                     text.contains("10Gbps", true) || href.contains("gpdl", true) ->
-                        tenGbps(href, seenUrls, callback)
+                        tenGbps(href, fileName, seenUrls, callback)
 
                     // direct Google Drive / googleusercontent links
                     href.contains("drive.google", true) || href.contains("googleusercontent", true) ->
-                        gdrive(href, seenUrls, callback)
+                        gdrive(href, fileName, seenUrls, callback)
 
-                    text.contains("FSLv2", true) -> Emit.link("FSLv2", fileNameOf(doc), href, null, seenUrls, callback, label = formatLabel(fileNameOf(doc)))
-                    text.contains("FSL", true) -> Emit.link("FSL", fileNameOf(doc), href, null, seenUrls, callback, label = formatLabel(fileNameOf(doc)))
-                    text.contains("Buzz", true) -> buzz(href, seenUrls, callback)
+                    text.contains("FSLv2", true) -> Emit.link("FSLv2", fileName, href, null, seenUrls, callback, label = formatLabel(fileName))
+                    text.contains("FSL", true) -> Emit.link("FSL", fileName, href, null, seenUrls, callback, label = formatLabel(fileName))
+                    text.contains("Buzz", true) -> buzz(href, fileName, seenUrls, callback)
                     text.contains("MGT", true) || href.contains("transfer.it", true) ->
-                        mgt(href, seenUrls, callback)
+                        mgt(href, fileName, seenUrls, callback)
                     // Pixel before "Download File": the button can be a pixeldrain link too
                     text.contains("Pixel", true) || href.contains("pixeldrain", true) ->
-                        pixel(href, seenUrls, callback)
+                        pixel(href, fileName, seenUrls, callback)
                     // Older uploads: "Download File [1.07 GB]" = direct workers.dev mkv
-                    text.contains("Download File", true) -> Emit.link("HubCloud", fileNameOf(doc), href, null, seenUrls, callback, label = formatLabel(fileNameOf(doc)))
-                    text.startsWith("Watch", true) -> watch(href, seenUrls, callback)
+                    text.contains("Download File", true) -> Emit.link("HubCloud", fileName, href, null, seenUrls, callback, label = formatLabel(fileName))
+                    text.startsWith("Watch", true) -> watch(href, fileName, seenUrls, callback)
                 }
             }
         }
@@ -626,7 +638,7 @@ open class HubCloud : ExtractorApi() {
     }
 
     /** Watch Online = b64-wrapped url on the button page. googleusercontent decodes die with 403. */
-    private suspend fun watch(href: String, seenUrls: MutableSet<String>, callback: (ExtractorLink) -> Unit) {
+    private suspend fun watch(href: String, fileName: String, seenUrls: MutableSet<String>, callback: (ExtractorLink) -> Unit) {
         val u = Regex("[?&]u=([^&]+)").find(href)?.groupValues?.get(1) ?: return
         val real = runCatching { b64d(URLDecoder.decode(u, "UTF-8")) }.getOrNull() ?: return
         if (!real.startsWith("http") || real.contains("googleusercontent")) return
@@ -636,35 +648,35 @@ open class HubCloud : ExtractorApi() {
         // entirely and the user would see no watch-online entry. Emit around
         // the local set (the process-wide Emit.seen still applies).
         if (!Emit.seen(real)) {
-            Emit.link("Watch", "", real, null, HashSet(), callback)
+            Emit.link("Watch", fileName, real, null, HashSet(), callback, label = formatLabel(fileName))
         }
     }
 
     /** T3: t3dl.php answers 302 with a signed R2 url. */
-    private suspend fun t3(href: String, seenUrls: MutableSet<String>, callback: (ExtractorLink) -> Unit) {
+    private suspend fun t3(href: String, fileName: String, seenUrls: MutableSet<String>, callback: (ExtractorLink) -> Unit) {
         val direct = resolveFinalUrl(href) ?: return
         // resolveFinalUrl returns the input when there was no Location - that
         // means the server answered an error page, nothing to play
         if (direct == href || !direct.startsWith("http")) return
-        Emit.link("T3", "", direct, null, seenUrls, callback)
+        Emit.link("T3", fileName, direct, null, seenUrls, callback, label = formatLabel(fileName))
     }
 
     /**
      * Server : 10Gbps: follow the redirect chain and keep the final direct url.
      * Some chains land on a wrapper page whose url keeps the target in link=.
      */
-    private suspend fun tenGbps(href: String, seenUrls: MutableSet<String>, callback: (ExtractorLink) -> Unit) {
+    private suspend fun tenGbps(href: String, fileName: String, seenUrls: MutableSet<String>, callback: (ExtractorLink) -> Unit) {
         var redirect = resolveFinalUrl(href) ?: href
         if (redirect.contains("link=")) {
             val raw = redirect.substringAfter("link=")
             redirect = runCatching { URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
         }
         if (!redirect.startsWith("http")) return
-        Emit.link("10Gbps", "", redirect, null, seenUrls, callback)
+        Emit.link("10Gbps", fileName, redirect, null, seenUrls, callback, label = formatLabel(fileName))
     }
 
     /** Direct Google links: drive.google.com file links -> usercontent download endpoint. */
-    private suspend fun gdrive(href: String, seenUrls: MutableSet<String>, callback: (ExtractorLink) -> Unit) {
+    private suspend fun gdrive(href: String, fileName: String, seenUrls: MutableSet<String>, callback: (ExtractorLink) -> Unit) {
         val url = if (href.contains("drive.google", true)) {
             val id = Regex("/file/d/([A-Za-z0-9_-]+)").find(href)?.groupValues?.get(1)
                 ?: Regex("[?&]id=([A-Za-z0-9_-]+)").find(href)?.groupValues?.get(1)
@@ -672,11 +684,11 @@ open class HubCloud : ExtractorApi() {
         } else {
             href
         }
-        Emit.link("GDrive", "", url, null, seenUrls, callback)
+        Emit.link("GDrive", fileName, url, null, seenUrls, callback, label = formatLabel(fileName))
     }
 
     /** pixeldrain.dev/u/ID -> api/file/ID (skip dead placeholder negn6f) */
-    private suspend fun pixel(href: String, seenUrls: MutableSet<String>, callback: (ExtractorLink) -> Unit) {
+    private suspend fun pixel(href: String, fileName: String, seenUrls: MutableSet<String>, callback: (ExtractorLink) -> Unit) {
         if (href.contains("pixel.hubcloud", ignoreCase = true)) return
         val id = Regex("""/(?:u|file)/([A-Za-z0-9]+)""", RegexOption.IGNORE_CASE)
             .find(href)?.groupValues?.get(1) ?: return
@@ -696,7 +708,7 @@ open class HubCloud : ExtractorApi() {
         }
         if (obj.has("can_download") && !obj.optBoolean("can_download", true)) return
         if (obj.optLong("size", 1L) <= 0L) return
-        Emit.link("Pixel", "", "$host/api/file/$id", "$host/", seenUrls, callback)
+        Emit.link("Pixel", fileName, "$host/api/file/$id", "$host/", seenUrls, callback, label = formatLabel(fileName))
     }
 
     // ───────────────────────── Buzz  (fuckingfast.net, buzzheavier family) ─────────────────────────
@@ -717,7 +729,7 @@ open class HubCloud : ExtractorApi() {
      * url; the same url asked with HX-Request:true answers an HX-Redirect
      * header holding the direct CDN link.
      */
-    private suspend fun buzz(href: String, seenUrls: MutableSet<String>, callback: (ExtractorLink) -> Unit) {
+    private suspend fun buzz(href: String, fileName: String, seenUrls: MutableSet<String>, callback: (ExtractorLink) -> Unit) {
         try {
             val base = runCatching { getBaseUrl(resolveFinalUrl(href) ?: href) }
                 .getOrDefault("https://fuckingfast.net")
@@ -756,14 +768,14 @@ open class HubCloud : ExtractorApi() {
                 ?: res.headers["Location"]
                 ?: res.headers["location"]
             if (direct != null && direct.startsWith("http")) {
-                Emit.link("Buzz", "", direct, null, seenUrls, callback)
+                Emit.link("Buzz", fileName, direct, null, seenUrls, callback, label = formatLabel(fileName))
                 return
             }
             // some deployments answer with the link in the body instead
             Regex("""https?://[^\s"'<>]+""").findAll(res.text)
                 .map { it.value }
                 .firstOrNull { it.contains("download", true) || BUZZ_MEDIA.containsMatchIn(it) }
-                ?.let { Emit.link("Buzz", "", it, null, seenUrls, callback) }
+                ?.let { Emit.link("Buzz", fileName, it, null, seenUrls, callback, label = formatLabel(fileName)) }
         } catch (_: Exception) {
             // nothing emitted
         }
@@ -777,7 +789,7 @@ open class HubCloud : ExtractorApi() {
      * cs/g?x=<id>&n=<node>&fn=... which 302s to a signed
      * userstorage.mega.co.nz url - a plain file with range support.
      */
-    private suspend fun mgt(href: String, seenUrls: MutableSet<String>, callback: (ExtractorLink) -> Unit) {
+    private suspend fun mgt(href: String, fileName: String, seenUrls: MutableSet<String>, callback: (ExtractorLink) -> Unit) {
         val xh = href.trimEnd('/').substringAfterLast('/').takeIf { it.isNotEmpty() } ?: return
         val nodes = runCatching {
             val res = app.post(
@@ -809,7 +821,7 @@ open class HubCloud : ExtractorApi() {
         // no referer -> 302 back to the transfer page instead of the file
         val direct = red.headers["Location"] ?: red.headers["location"] ?: return
         if (!direct.startsWith("http") || direct.contains("transfer.it")) return
-        Emit.link("MGT", "", direct, null, seenUrls, callback)
+        Emit.link("MGT", fileName, direct, null, seenUrls, callback, label = formatLabel(fileName))
     }
 }
 
