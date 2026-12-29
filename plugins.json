@@ -343,23 +343,23 @@
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/MultiMovies.cs3",
         "status": 1,
-        "version": 1,
+        "version": 2,
         "name": "MultiMovies",
         "internalName": "MultiMovies",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "MultiMovies movies and series (m1.multimovies.living catalog, TMDB artwork, multi-server streams)",
-        "fileSize": 122848,
+        "fileSize": 168553,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
         "language": "hi",
         "tvTypes": [
             "Movie",
             "TvSeries"
         ],
-        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/MultiMovies/icon.png",
+        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/MultiMovies/icon.webp",
         "apiVersion": 1,
-        "fileHash": "sha256-c55bc4ff4ff89d42388726653b9a49b87394477f3bcbba44fa1a3ef349a4f383"
+        "fileHash": "sha256-f3fc0a1d0ee61e2849e2e3308c777f9db57d06f106b75273ccf790d81e1d6d5b"
     },
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/OttBangla.cs3",
