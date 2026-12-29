@@ -172,17 +172,13 @@ class AniVortexProvider : MainAPI() {
         val title = detail.title
         val score = Score.from10(detail.rating)
         val recs = detail.recommendations.mapNotNull { it.toSearch() }.filter { it.url != url }
-        val actors = detail.cast.mapNotNull { c ->
-            ActorData(Actor(c.name, c.profileUrl), roleString = c.character)
-        }
 
-        // TMDB enrichment: artwork (backdrop / logo / poster fallback),
-        // overview, age rating, rating, duration
+        // TMDB values come first; API data is used only when TMDB has none
         val isSeries = detail.contentType == "anime" || detail.contentType == "series"
         val tmdb = Tmdb.resolve(title, detail.year, isMovie = !isSeries)
 
-        val poster = detail.posterUrl ?: tmdb?.poster
-        val backdrop = detail.backdropUrl ?: tmdb?.backdrop
+        val poster = tmdb?.poster ?: detail.posterUrl
+        val backdrop = tmdb?.backdrop ?: detail.backdropUrl
         val plot = tmdb?.overview ?: detail.overview
         val contentRating = tmdb?.certification ?: if (detail.isAdult) "18+" else null
         val finalScore = tmdb?.rating?.let { Score.from10(it) } ?: score
@@ -207,7 +203,7 @@ class AniVortexProvider : MainAPI() {
                         this.episode = ep.episodeNumber
                         this.name = meta?.name ?: ep.title
                         this.description = meta?.description ?: ep.description
-                        this.posterUrl = ep.thumbnailUrl ?: meta?.still
+                        this.posterUrl = meta?.still ?: ep.thumbnailUrl
                         meta?.airDate?.let { addDate(it) }
                     }
                 }
@@ -220,8 +216,6 @@ class AniVortexProvider : MainAPI() {
                 this.year = detail.year
                 this.plot = plot
                 this.score = finalScore
-                this.tags = detail.genres.takeIf { it.isNotEmpty() }
-                this.actors = actors.takeIf { it.isNotEmpty() }
                 this.duration = tmdb?.duration
                 this.recommendations = recs
                 this.contentRating = contentRating
@@ -235,8 +229,6 @@ class AniVortexProvider : MainAPI() {
                 this.year = detail.year
                 this.plot = plot
                 this.score = finalScore
-                this.tags = detail.genres.takeIf { it.isNotEmpty() }
-                this.actors = actors.takeIf { it.isNotEmpty() }
                 this.duration = tmdb?.duration
                 this.recommendations = recs
                 this.contentRating = contentRating
@@ -346,6 +338,10 @@ class AniVortexProvider : MainAPI() {
             val airDate: String?
         )
 
+        /** string value of a key; null when missing, JSON null or blank */
+        private fun JSONObject.text(key: String): String? =
+            if (isNull(key)) null else optString(key).takeIf { it.isNotBlank() }
+
         /** comparison form: lowercase, single spaces, plain quotes, accents folded */
         private fun norm(s: String?): String? {
             val raw = s?.trim()?.replace(Regex("\\s+"), " ")
@@ -426,7 +422,7 @@ class AniVortexProvider : MainAPI() {
             val images = root.optJSONObject("images")
             val backdrop = pickImage(images?.optJSONArray("backdrops"), nullsFirst = true)
             val logo = pickImage(images?.optJSONArray("logos"), nullsFirst = false)
-            val poster = root.optString("poster_path").takeIf { it.isNotBlank() }?.let { "$IMG$it" }
+            val poster = root.text("poster_path")?.let { "$IMG$it" }
 
             val certification = if (type == "movie") {
                 root.optJSONObject("release_dates")?.optJSONArray("results")?.let { arr ->
@@ -455,7 +451,7 @@ class AniVortexProvider : MainAPI() {
                 backdrop,
                 logo,
                 poster,
-                root.optString("overview").takeIf { it.isNotBlank() },
+                root.text("overview"),
                 root.optDouble("vote_average").takeIf { !it.isNaN() && it > 0 },
                 duration,
                 certification
@@ -496,10 +492,10 @@ class AniVortexProvider : MainAPI() {
                         val n = e.optInt("episode_number", -1)
                         if (n <= 0) continue
                         map[s to n] = EpisodeMeta(
-                            e.optString("name").takeIf { it.isNotBlank() },
-                            e.optString("overview").takeIf { it.isNotBlank() },
-                            e.optString("still_path").takeIf { it.isNotBlank() }?.let { "$IMG$it" },
-                            e.optString("air_date").takeIf { it.isNotBlank() }
+                            e.text("name"),
+                            e.text("overview"),
+                            e.text("still_path")?.let { "$IMG$it" },
+                            e.text("air_date")
                         )
                     }
                 }
