@@ -11,7 +11,8 @@ import com.lagradost.cloudstream3.utils.newExtractorLink
 /** what the provider hands from load() to loadLinks() */
 data class AniVortexPlayData(
     val titleId: Int,
-    val episodeId: Int? = null
+    val episodeId: Int? = null,
+    val isMovie: Boolean = false
 )
 
 class AniVortexProvider : MainAPI() {
@@ -25,7 +26,7 @@ class AniVortexProvider : MainAPI() {
      * mainPage data formats:
      *   "home|movie_series|recent_movies"  - a home section of a catalog
      *   "home|anime|latest_anime"
-     *   "ott|netflix"                       - an ott platform title list (cursor paginated)
+     *   "ott|netflix"                       - an ott platform list (cursor paginated)
      */
     override val mainPage = mainPageOf(
         "home|movie_series|recent_movies" to "Recently Added Movies",
@@ -54,6 +55,10 @@ class AniVortexProvider : MainAPI() {
                 .maxOrNull()
             return best ?: Qualities.Unknown.value
         }
+
+        /** the poster of a card: poster first, then the backdrop */
+        private fun AniVortexApi.Card.poster(): String? =
+            posterUrl ?: backdropUrl
     }
 
     // ---------------- Home ----------------
@@ -72,9 +77,8 @@ class AniVortexProvider : MainAPI() {
             else -> {
                 val catalog = parts.getOrNull(1) ?: "movie_series"
                 val sectionKey = parts.getOrNull(2) ?: ""
-                val home = AniVortexApi.home(catalog)
-                items = home?.sections
-                    ?.firstOrNull { it.key.equals(sectionKey, ignoreCase = true) }
+                items = AniVortexApi.home(catalog)
+                    .firstOrNull { it.key.equals(sectionKey, ignoreCase = true) }
                     ?.items.orEmpty()
                     .mapNotNull { it.toSearch() }
                 // home sections are fixed lists - no pagination
@@ -95,67 +99,61 @@ class AniVortexProvider : MainAPI() {
         }
 
         var cursor = cursors[page]
-        var walkFrom = 1
         if (cursor == null && page > 1) {
             // find the furthest page below this one that we already know
             var known = page - 1
             while (known > 1 && !cursors.containsKey(known)) known--
-            walkFrom = known
             // walk the missing pages silently
-            for (p in walkFrom until page) {
+            for (p in known until page) {
                 val walk = AniVortexApi.ottTitles(slug, cursors[p]) ?: return emptyList<SearchResponse>() to false
-                val next = walk.page?.nextCursor?.takeIf { it.isNotBlank() } ?: return emptyList<SearchResponse>() to false
+                val next = walk.nextCursor ?: return emptyList<SearchResponse>() to false
                 cursors[p + 1] = next
             }
             cursor = cursors[page] ?: return emptyList<SearchResponse>() to false
         }
 
         val result = AniVortexApi.ottTitles(slug, cursor) ?: return emptyList<SearchResponse>() to false
-        val items = result.items.orEmpty().mapNotNull { it.toSearch() }
-        val hasMore = result.page?.hasMore == true &&
-            !result.page?.nextCursor.isNullOrBlank()
-        if (hasMore) {
-            result.page?.nextCursor?.let { cursors[page + 1] = it }
+        val items = result.items.mapNotNull { it.toSearch() }
+        if (result.hasMore) {
+            result.nextCursor?.let { cursors[page + 1] = it }
         } else {
             cursors.remove(page + 1)
         }
-        return items to hasMore
+        return items to result.hasMore
     }
 
     // ---------------- Search ----------------
 
     override suspend fun search(query: String, page: Int): SearchResponseList {
         if (query.isBlank() || page > 1) return newSearchResponseList(emptyList(), false)
-        val res = AniVortexApi.search(query) ?: return newSearchResponseList(emptyList(), false)
-        val items = res.items.orEmpty().mapNotNull { it.toSearch() }.distinctBy { it.url }
+        val items = AniVortexApi.search(query).mapNotNull { it.toSearch() }.distinctBy { it.url }
         // the search endpoint has no pagination
         return newSearchResponseList(items, false)
     }
 
     /** one catalog card -> search response */
-    private fun CatalogItem.toSearch(): SearchResponse? {
-        val id = id ?: return null
-        val title = title?.trim()?.takeIf { it.isNotBlank() } ?: originalTitle?.trim() ?: return null
-        val url = "$mainUrl/titles/$id"
-        return when (contentType) {
-            "anime" -> newTvSeriesSearchResponse(title, url, TvType.Anime) {
-                this.posterUrl = posterUrl?.takeIf { it.isNotBlank() }
-                this.year = releaseYear
+    private fun AniVortexApi.Card.toSearch(): SearchResponse? {
+        val href = "$mainUrl/titles/$id"
+        val poster = poster()
+        return when (contentType?.lowercase()) {
+            "anime" -> newTvSeriesSearchResponse(title, href, TvType.Anime) {
+                this.posterUrl = poster
+                this.year = year
                 this.score = Score.from10(rating)
             }
-            "anime_movie" -> newMovieSearchResponse(title, url, TvType.AnimeMovie) {
-                this.posterUrl = posterUrl?.takeIf { it.isNotBlank() }
-                this.year = releaseYear
+            "anime_movie" -> newMovieSearchResponse(title, href, TvType.AnimeMovie) {
+                this.posterUrl = poster
+                this.year = year
                 this.score = Score.from10(rating)
             }
-            "series" -> newTvSeriesSearchResponse(title, url, TvType.TvSeries) {
-                this.posterUrl = posterUrl?.takeIf { it.isNotBlank() }
-                this.year = releaseYear
+            "series" -> newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
+                this.posterUrl = poster
+                this.year = year
                 this.score = Score.from10(rating)
             }
-            else -> newMovieSearchResponse(title, url, TvType.Movie) {
-                this.posterUrl = posterUrl?.takeIf { it.isNotBlank() }
-                this.year = releaseYear
+            else -> newMovieSearchResponse(title, href, TvType.Movie) {
+                this.posterUrl = poster
+                this.year = year
                 this.score = Score.from10(rating)
             }
         }
@@ -168,31 +166,42 @@ class AniVortexProvider : MainAPI() {
             ?: throw ErrorLoadingException("bad url: $url")
         val detail = AniVortexApi.title(id) ?: throw ErrorLoadingException("no details")
 
-        val title = detail.title?.trim()?.takeIf { it.isNotBlank() }
-            ?: detail.originalTitle?.trim().orEmpty()
-        val plot = detail.overview?.trim()?.takeIf { it.isNotBlank() }
-        val poster = detail.posterUrl?.takeIf { it.isNotBlank() }
-        val backdrop = detail.backdropUrl?.takeIf { it.isNotBlank() }
+        val title = detail.title
         val score = Score.from10(detail.rating)
-        val recs = detail.recommendations.orEmpty().mapNotNull { it.toSearch() }.filter { it.url != url }
+        val recs = detail.recommendations.mapNotNull { it.toSearch() }.filter { it.url != url }
+        val actors = detail.cast.mapNotNull { c ->
+            ActorData(Actor(c.name, c.profileUrl), roleString = c.character)
+        }
 
+        // TMDB enrichment: artwork (poster / backdrop / logo), overview,
+        // age rating, genres, actors, rating
         val isSeries = detail.contentType == "anime" || detail.contentType == "series"
-        val seasons = if (isSeries) AniVortexApi.watch(id)?.seasons.orEmpty() else emptyList()
+        val tmdb = AniVortexTmdb.fetchMetadata(
+            title, detail.originalTitle, detail.year, isMovie = !isSeries
+        )
+
+        val poster = detail.posterUrl ?: tmdb.posterUrl
+        val backdrop = detail.backdropUrl ?: tmdb.backdropUrl
+        val plot = tmdb.overview ?: detail.overview
+        val genres = (detail.genres.ifEmpty { tmdb.genres.orEmpty() }).takeIf { it.isNotEmpty() }
+        val contentRating = tmdb.contentRating ?: if (detail.isAdult) "18+" else null
+        val finalScore = tmdb.rating?.let { Score.from10(it) } ?: score
+        val finalActors = actors.ifEmpty { tmdb.actors.orEmpty() }
+
+        val seasons = if (isSeries) AniVortexApi.watch(id) else emptyList()
 
         return if (isSeries && seasons.isNotEmpty()) {
             // every season's episodes (each season walks its cursor pages)
-            val episodes = seasons.sortedBy { it.seasonNumber ?: 0 }.flatMap { season ->
-                val seasonNumber = season.seasonNumber ?: 1
-                AniVortexApi.allEpisodes(season.id ?: return@flatMap emptyList())
-                    .sortedBy { it.episodeNumber ?: 0 }
+            val episodes = seasons.sortedBy { it.seasonNumber }.flatMap { season ->
+                AniVortexApi.allEpisodes(season.id)
+                    .sortedBy { it.episodeNumber }
                     .mapNotNull { ep ->
-                        val epId = ep.id ?: return@mapNotNull null
-                        newEpisode(AniVortexPlayData(id, epId).toJson()) {
-                            this.season = ep.seasonNumber ?: seasonNumber
-                            this.episode = ep.episodeNumber ?: 0
-                            this.name = ep.title?.takeIf { it.isNotBlank() }
-                            this.description = ep.description?.takeIf { it.isNotBlank() }
-                            this.posterUrl = ep.thumbnailUrl?.takeIf { it.isNotBlank() }
+                        newEpisode(AniVortexPlayData(id, ep.id, isMovie = false).toJson()) {
+                            this.season = ep.seasonNumber
+                            this.episode = ep.episodeNumber
+                            this.name = ep.title
+                            this.description = ep.description
+                            this.posterUrl = ep.thumbnailUrl
                         }
                     }
             }
@@ -200,22 +209,30 @@ class AniVortexProvider : MainAPI() {
             newTvSeriesLoadResponse(title, url, type, episodes) {
                 this.posterUrl = poster
                 this.backgroundPosterUrl = backdrop
-                this.year = detail.releaseYear
+                this.logoUrl = tmdb.logoUrl
+                this.year = detail.year
                 this.plot = plot
-                this.score = score
+                this.score = finalScore
+                this.tags = genres
+                this.actors = finalActors
+                this.duration = tmdb.duration
                 this.recommendations = recs
-                this.contentRating = if (detail.isAdult == true) "18+" else null
+                this.contentRating = contentRating
             }
         } else {
             val type = if (detail.contentType == "anime_movie") TvType.AnimeMovie else TvType.Movie
-            newMovieLoadResponse(title, url, type, AniVortexPlayData(id).toJson()) {
+            newMovieLoadResponse(title, url, type, AniVortexPlayData(id, isMovie = true).toJson()) {
                 this.posterUrl = poster
                 this.backgroundPosterUrl = backdrop
-                this.year = detail.releaseYear
+                this.logoUrl = tmdb.logoUrl
+                this.year = detail.year
                 this.plot = plot
-                this.score = score
+                this.score = finalScore
+                this.tags = genres
+                this.actors = finalActors
+                this.duration = tmdb.duration
                 this.recommendations = recs
-                this.contentRating = if (detail.isAdult == true) "18+" else null
+                this.contentRating = contentRating
             }
         }
     }
@@ -231,17 +248,16 @@ class AniVortexProvider : MainAPI() {
         val playData = runCatching { parseJson<AniVortexPlayData>(data) }.getOrNull() ?: return false
         // playback urls are time-limited: always fetched fresh here
         val playback = AniVortexApi.playback(playData.titleId, playData.episodeId) ?: return false
-        val server = playback.server ?: return false
-        val serverName = server.name?.takeIf { it.isNotBlank() } ?: "AniVortex"
+        val serverName = playback.serverName ?: "AniVortex"
 
         val seenUrls = HashSet<String>()
-        for (language in server.languages.orEmpty()) {
+        for (language in playback.languages) {
             val langLabel = language.name?.trim()?.takeIf { it.isNotBlank() }
                 ?: language.code?.uppercase().orEmpty()
 
             // 1) stream sources (dash / mp4)
-            for (source in language.playback?.sources.orEmpty()) {
-                val url = source.url?.takeIf { it.startsWith("http") } ?: continue
+            for (source in language.sources) {
+                val url = source.url
                 if (!seenUrls.add(url)) continue
                 val format = source.format?.lowercase().orEmpty()
                 val type = when {
@@ -252,14 +268,14 @@ class AniVortexProvider : MainAPI() {
                 callback(
                     newExtractorLink(serverName, "$serverName · $langLabel", url, type) {
                         this.quality = qualityOf(source.quality)
-                        source.headers?.takeIf { it.isNotEmpty() }?.let { this.headers = it }
+                        if (source.headers.isNotEmpty()) this.headers = source.headers
                     }
                 )
             }
 
             // 2) download options (mp4, per quality)
-            for (download in language.downloadOptions.orEmpty()) {
-                val url = download.url?.takeIf { it.startsWith("http") } ?: continue
+            for (download in language.downloadOptions) {
+                val url = download.url
                 if (!seenUrls.add(url)) continue
                 val qualityLabel = download.quality?.trim().orEmpty()
                 val label = if (langLabel.isBlank()) "$serverName $qualityLabel"
@@ -267,18 +283,17 @@ class AniVortexProvider : MainAPI() {
                 callback(
                     newExtractorLink(serverName, label, url, ExtractorLinkType.VIDEO) {
                         this.quality = qualityOf(download.quality)
-                        download.headers?.takeIf { it.isNotEmpty() }?.let { this.headers = it }
+                        if (download.headers.isNotEmpty()) this.headers = download.headers
                     }
                 )
             }
         }
 
         // 3) subtitles (signed srt urls on the CDN, plain GET)
-        for (subtitle in server.subtitles.orEmpty()) {
-            val url = subtitle.url?.takeIf { it.startsWith("http") } ?: continue
-            val lang = subtitle.languageName?.trim()?.takeIf { it.isNotBlank() }
+        for (subtitle in playback.subtitles) {
+            val lang = subtitle.languageName
                 ?: subtitle.languageCode?.uppercase().orEmpty().ifBlank { "Sub" }
-            runCatching { subtitleCallback(SubtitleFile(lang, url)) }
+            runCatching { subtitleCallback(SubtitleFile(lang, subtitle.url)) }
         }
         return true
     }
