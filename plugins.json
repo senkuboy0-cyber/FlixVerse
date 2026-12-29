@@ -2,14 +2,14 @@
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/AniVortex.cs3",
         "status": 1,
-        "version": 3,
+        "version": 4,
         "name": "AniVortex",
         "internalName": "AniVortex",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "AniVortex \u2014 Anime, Movies & TV Series streaming (all languages, subtitles)",
-        "fileSize": 67378,
+        "fileSize": 70897,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
         "language": "hi",
         "tvTypes": [
@@ -20,7 +20,7 @@
         ],
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/AniVortex/icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-aada23db7b59d56eaacfc9cee1e2b5414016f38a8f1aefced04a5085a01ea409"
+        "fileHash": "sha256-2d3fb8f33f4c52203295f6d21846937a54dc75f748c49d3b19ef9438ec82c836"
     },
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/CastleTv.cs3",
