@@ -381,10 +381,10 @@ open class LinkritBase : ExtractorApi() {
             // 3) otherwise the landing is a file page on another supported
             //    host (hubdrive / hubcloud / filepress families) - dispatch it
             runCatching {
-                com.lagradost.cloudstream3.utils.loadExtractor(landed, url, subtitleCallback, callback)
+                OwnExtractors.invoke(landed, url, subtitleCallback, callback)
             }
             if (finalUrl != landed) runCatching {
-                com.lagradost.cloudstream3.utils.loadExtractor("https://$finalUrl", url, subtitleCallback, callback)
+                OwnExtractors.invoke("https://$finalUrl", url, subtitleCallback, callback)
             }
         } catch (_: Exception) {
             // nothing emitted
@@ -668,7 +668,7 @@ open class GdflixBase : ExtractorApi() {
                                     mgt(mirror)?.let { emit("Mgt", it) }
                                 }
                                 else -> runCatching {
-                                    loadExtractor(mirror, url, subtitleCallback = subtitleCallback, callback = callback)
+                                    OwnExtractors.invoke(mirror, url, subtitleCallback, callback)
                                 }
                             }
                         }
@@ -1075,7 +1075,7 @@ open class FilepressBase : ExtractorApi() {
             suspend fun emitExtractable(link: String, label: String, quality: Int) {
                 if (!link.startsWith("http") || !emitted.add(link)) return
                 runCatching {
-                    loadExtractor(link, url, subtitleCallback = subtitleCallback, callback = callback)
+                    OwnExtractors.invoke(link, url, subtitleCallback, callback)
                 }
             }
 
@@ -1356,7 +1356,7 @@ open class FilepressBase : ExtractorApi() {
             if (emitted.add(link)) {
                 resolvedTypes.add(type)
                 runCatching {
-                    loadExtractor(link, pageUrl, subtitleCallback = subtitleCallback, callback = callback)
+                    OwnExtractors.invoke(link, pageUrl, subtitleCallback, callback)
                 }
             }
         }

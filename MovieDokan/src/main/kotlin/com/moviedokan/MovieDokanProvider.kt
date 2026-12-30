@@ -61,6 +61,65 @@ data class MdData(
     @JsonProperty("fn") val fileName: String? = null         // file name hint from the series card
 )
 
+// ───────────────────────────────────────────────────────────
+// Own-extractor dispatch
+//
+// The extractors this extension ships itself. Their urls are dispatched
+// to these instances directly, so they are always resolved by the code
+// written for them and never reach the app's shared built-in extractor
+// pool. Only hosts this extension has no extractor for fall through to
+// loadExtractor (the app's own extractors).
+//
+// The match runs on the url's authority part (scheme stripped, cut at
+// the first path slash, lowercased), so domain rotations and subdomains
+// of one family (new6.filepress.lat / xcloud1.space / ...) all route to
+// their own extractor while a token appearing only in a path or query
+// can never trigger a match.
+// ───────────────────────────────────────────────────────────
+internal object OwnExtractors {
+
+    // one instance per extractor (family) this extension ships
+    private val filepress    = Filepress()
+    private val filebee      = Filebee()
+    private val buzzHeavier  = BuzzHeavierBase()
+    private val vikingFile   = VikingFileBase()
+    private val goFile       = GoFileBase()
+    private val gdflix       = Gdflix()
+    private val xCloud       = XCloudBase()
+
+    /** authority (host[:port]) of a url, lowercased */
+    private fun authority(url: String): String =
+        url.substringAfter("://", url).substringBefore('/').lowercase()
+
+    /**
+     * Url dispatch: every host this extension has its own extractor for
+     * is resolved by that extractor; any other host falls through to the
+     * shared built-in extractor pool of the app.
+     */
+    suspend fun invoke(
+        url: String,
+        referer: String?,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val h = authority(url)
+        return try {
+            when {
+                h.contains("filepress")   -> { filepress.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("filebee")     -> { filebee.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("buzzheavier") -> { buzzHeavier.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("vikingfile") -> { vikingFile.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("gofile")     -> { goFile.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("gdflix")     -> { gdflix.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("xcloud")    -> { xCloud.getUrl(url, referer, subtitleCallback, callback); true }
+                else -> loadExtractor(url, referer, subtitleCallback, callback)
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+}
+
 class MovieDokanProvider : MainAPI() {
     override var mainUrl = "https://moviedokan.vip"
     override var name = "MovieDokan"

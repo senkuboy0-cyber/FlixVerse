@@ -803,14 +803,14 @@ open class CineVerse : ExtractorApi() {
                     "streamhg" -> {
                         val mirror = streamHgMirror(origin, code)
                             ?: dataUrl.takeIf { it.startsWith("http") }
-                        if (mirror != null) loadExtractor(mirror, url, subtitleCallback, callback)
+                        if (mirror != null) OwnExtractors.invoke(mirror, url, subtitleCallback, callback)
                     }
                     "hdplay4u" -> {
                         val key = Regex("""[?&]c=([^&"]+)""").find(dataUrl)?.groupValues?.get(1)
                             ?: code.takeIf { it.contains(":") }
                         val watch = key?.let { hubUrl(it) }
                             ?: dataUrl.takeIf { it.startsWith("http") }
-                        if (watch != null) loadExtractor(watch, url, subtitleCallback, callback)
+                        if (watch != null) OwnExtractors.invoke(watch, url, subtitleCallback, callback)
                     }
                     else -> {
                         val absolute = when {
@@ -818,7 +818,7 @@ open class CineVerse : ExtractorApi() {
                             dataUrl.startsWith("/") -> origin + dataUrl
                             else -> null
                         }
-                        if (absolute != null) loadExtractor(absolute, url, subtitleCallback, callback)
+                        if (absolute != null) OwnExtractors.invoke(absolute, url, subtitleCallback, callback)
                     }
                 }
             }
@@ -894,7 +894,7 @@ class Neozen : ExtractorApi() {
         // static fallback embeds of the page, keyed by id type - dispatched
         // alongside the file platforms so both server groups appear
         fallbackEmbeds(html, idType, finalId, season, epname).amap { embed ->
-            runCatching { loadExtractor(embed, url, subtitleCallback, callback) }
+            runCatching { OwnExtractors.invoke(embed, url, subtitleCallback, callback) }
         }
 
         // every file entry resolves at once - each one walks its own chain
@@ -926,7 +926,7 @@ class Neozen : ExtractorApi() {
                 for (key in codes.keys()) {
                     val siteUrl = sources.optJSONObject(key)?.str("siteUrl") ?: continue
                     val code = codes.optString(key, "").takeIf { it.isNotBlank() } ?: continue
-                    loadExtractor(
+                    OwnExtractors.invoke(
                         siteUrl.trimEnd('/') + "/" + code.trimStart('/'),
                         url, subtitleCallback, callback
                     )

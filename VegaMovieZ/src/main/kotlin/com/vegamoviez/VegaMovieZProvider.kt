@@ -71,6 +71,84 @@ data class VegaFile(
     val links: List<String> = emptyList()
 )
 
+// ───────────────────────────────────────────────────────────
+// Own-extractor dispatch
+//
+// The extractors this extension ships itself. Their urls are dispatched
+// to these instances directly, so they are always resolved by the code
+// written for them and never reach the app's shared built-in extractor
+// pool. Only hosts this extension has no extractor for fall through to
+// loadExtractor (the app's own extractors). Every handoff inside this
+// extension (provider, extractors, extractor-to-extractor) routes
+// through here, so an own-extractor url never reaches the built-in
+// pool even by mistake.
+//
+// The match runs on the url's authority part (scheme stripped, cut at
+// the first path slash, lowercased), so domain rotations and subdomains
+// of one family (hubcloud.foo/new6.filepress.lat/...) all route to their
+// own extractor while a token appearing only in a path or query can
+// never trigger a match.
+// ───────────────────────────────────────────────────────────
+internal object OwnExtractors {
+
+    // one instance per extractor family this extension ships
+    private val hubCloud  = HubCloud()
+    private val vCloud    = VCloud()
+    private val hubDrive  = HubDrive()
+    private val gdflix    = Gdflix()
+    private val gdLink    = GdLink()
+    private val driveBot  = DriveBot()
+    private val goFile    = GoFile()
+    private val filepress = Filepress()
+    private val filebee   = Filebee()
+    private val fastxyz   = Fastxyz()
+    private val fastDl    = FastDl()
+    private val vegaPlay  = VegaPlay()
+    private val playDrive = PlayDrive()
+    private val play4u    = Play4u()
+    private val m4uPlay   = M4uPlay()
+
+    /** authority (host[:port]) of a url, lowercased */
+    private fun authority(url: String): String =
+        url.substringAfter("://", url).substringBefore('/').lowercase()
+
+    /**
+     * Url dispatch: every host this extension has its own extractor for
+     * is resolved by that extractor; any other host falls through to the
+     * shared built-in extractor pool of the app.
+     */
+    suspend fun invoke(
+        url: String,
+        referer: String?,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val h = authority(url)
+        return try {
+            when {
+                h.contains("hubcloud")  -> { hubCloud.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("vcloud")    -> { vCloud.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("hubdrive")  -> { hubDrive.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("gdflix")    -> { gdflix.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("gdlink")    -> { gdLink.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("drivebot")  -> { driveBot.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("gofile")    -> { goFile.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("filepress") -> { filepress.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("filebee")   -> { filebee.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("fastxyz")  -> { fastxyz.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("fastdl")    -> { fastDl.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("vegaplay")  -> { vegaPlay.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("playdrive") -> { playDrive.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("play4u")    -> { play4u.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("m4uplay")   -> { m4uPlay.getUrl(url, referer, subtitleCallback, callback); true }
+                else -> loadExtractor(url, referer, subtitleCallback, callback)
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+}
+
 class VegaMovieZProvider : MainAPI() {
     override var mainUrl = "https://vegamoviez.im"
     override var name = "VegaMovieZ"
@@ -670,60 +748,6 @@ class VegaMovieZProvider : MainAPI() {
 
     // ---------------- Links ----------------
 
-    // The extractors this extension ships itself. Their urls are dispatched
-    // to these instances directly, so they are always resolved by the code
-    // written for them and never fall through to the app's shared pool.
-    private val hubCloud  = HubCloud()
-    private val vCloud    = VCloud()
-    private val hubDrive  = HubDrive()
-    private val gdflix    = Gdflix()
-    private val gdLink    = GdLink()
-    private val driveBot  = DriveBot()
-    private val goFile    = GoFile()
-    private val filepress = Filepress()
-    private val filebee   = Filebee()
-    private val fastxyz   = Fastxyz()
-    private val fastDl    = FastDl()
-    private val vegaPlay  = VegaPlay()
-    private val playDrive = PlayDrive()
-    private val play4u    = Play4u()
-    private val m4uPlay   = M4uPlay()
-
-    /**
-     * Url dispatch: every host this extension has its own extractor for is
-     * resolved by that extractor; any other host falls through to the
-     * shared extractor pool of the app.
-     */
-    private suspend fun invokeExtractor(
-        url: String,
-        referer: String,
-        subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit
-    ): Boolean {
-        return try {
-            when {
-                url.contains("hubcloud", true)  -> { hubCloud.getUrl(url, referer, subtitleCallback, callback); true }
-                url.contains("vcloud", true)    -> { vCloud.getUrl(url, referer, subtitleCallback, callback); true }
-                url.contains("hubdrive", true)  -> { hubDrive.getUrl(url, referer, subtitleCallback, callback); true }
-                url.contains("gdflix", true)    -> { gdflix.getUrl(url, referer, subtitleCallback, callback); true }
-                url.contains("gdlink", true)    -> { gdLink.getUrl(url, referer, subtitleCallback, callback); true }
-                url.contains("drivebot", true)  -> { driveBot.getUrl(url, referer, subtitleCallback, callback); true }
-                url.contains("gofile", true)    -> { goFile.getUrl(url, referer, subtitleCallback, callback); true }
-                url.contains("filepress", true) -> { filepress.getUrl(url, referer, subtitleCallback, callback); true }
-                url.contains("filebee", true)   -> { filebee.getUrl(url, referer, subtitleCallback, callback); true }
-                url.contains("fastxyz", true)   -> { fastxyz.getUrl(url, referer, subtitleCallback, callback); true }
-                url.contains("fastdl", true)    -> { fastDl.getUrl(url, referer, subtitleCallback, callback); true }
-                url.contains("vegaplay", true)  -> { vegaPlay.getUrl(url, referer, subtitleCallback, callback); true }
-                url.contains("playdrive", true) -> { playDrive.getUrl(url, referer, subtitleCallback, callback); true }
-                url.contains("play4u", true)    -> { play4u.getUrl(url, referer, subtitleCallback, callback); true }
-                url.contains("m4uplay", true)   -> { m4uPlay.getUrl(url, referer, subtitleCallback, callback); true }
-                else -> loadExtractor(url, referer, subtitleCallback, callback)
-            }
-        } catch (_: Exception) {
-            false
-        }
-    }
-
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -734,7 +758,7 @@ class VegaMovieZProvider : MainAPI() {
         files.amap { f ->
             f.links.forEach { link ->
                 runCatching {
-                    invokeExtractor(HostFix.fix(link), mainUrl, subtitleCallback, callback)
+                    OwnExtractors.invoke(HostFix.fix(link), mainUrl, subtitleCallback, callback)
                 }
             }
         }

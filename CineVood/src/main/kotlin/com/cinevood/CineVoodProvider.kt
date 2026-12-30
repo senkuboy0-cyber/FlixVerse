@@ -43,6 +43,88 @@ data class CvFile(
  * - Dead hosts seen in the wild: hubcloud.foo -> hubcloud.mov,
  *   new2.filepress.cloud -> new6.filepress.lat (fixed before dispatch).
  */
+// ───────────────────────────────────────────────────────────
+// Own-extractor dispatch
+//
+// The extractors this extension ships itself. Their urls are dispatched
+// to these instances directly, so they are always resolved by the code
+// written for them and never reach the app's shared built-in extractor
+// pool. Only hosts this extension has no extractor for fall through to
+// loadExtractor (the app's own extractors).
+//
+// The match runs on the url's authority part (scheme stripped, cut at
+// the first path slash, lowercased), so domain rotations and subdomains
+// of one family all route to their own extractor while a token appearing
+// only in a path or query can never trigger a match.
+// ───────────────────────────────────────────────────────────
+internal object OwnExtractors {
+
+    // one instance per extractor (family) this extension ships
+    private val hubCloud   = HubCloud()
+    private val gdflix     = Gdflix()
+    private val filepress = Filepress()
+    private val filebee   = Filebee()
+    private val oxxFile    = OxxFile()
+    private val driveHub   = DriveHub()
+    private val vikingFile = VikingFile()
+    private val vidara    = Vidara()
+    private val strmUp    = StrmUp()
+    private val vinovo    = Vinovo()
+    private val dood      = Dood()
+    private val d000d     = D000d()
+    private val dooood    = Dooood()
+    private val ds2Play   = Ds2Play()
+    private val streamWish = StreamWish()
+    private val embedWish = EmbedWish()
+    private val wishOnly  = WishOnly()
+    private val awish     = Awish()
+    private val vidWish   = VidWish()
+
+    /** authority (host[:port]) of a url, lowercased */
+    private fun authority(url: String): String =
+        url.substringAfter("://", url).substringBefore('/').lowercase()
+
+    /**
+     * Url dispatch: every host this extension has its own extractor for
+     * is resolved by that extractor; any other host falls through to the
+     * shared built-in extractor pool of the app.
+     */
+    suspend fun invoke(
+        url: String,
+        referer: String?,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val h = authority(url)
+        return try {
+            when {
+                h.contains("hubcloud")   -> { hubCloud.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("gdflix")     -> { gdflix.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("filepress") -> { filepress.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("filebee")   -> { filebee.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("oxxfile")    -> { oxxFile.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("drivehub")   -> { driveHub.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("vikingfile") -> { vikingFile.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("vidara")    -> { vidara.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("strmup")    -> { strmUp.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("vinovo")    -> { vinovo.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("dooood")    -> { dooood.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("d000d")     -> { d000d.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("ds2play")   -> { ds2Play.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("dood")      -> { dood.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("streamwish") -> { streamWish.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("embedwish") -> { embedWish.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("wishonly")  -> { wishOnly.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("awish")     -> { awish.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("vidwish")   -> { vidWish.getUrl(url, referer, subtitleCallback, callback); true }
+                else -> loadExtractor(url, referer, subtitleCallback, callback)
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+}
+
 class CineVoodProvider : MainAPI() {
     override var mainUrl = "https://new4.cinevood.plus"
     override var name = "CineVood"
@@ -506,8 +588,11 @@ class CineVoodProvider : MainAPI() {
             for (link in file.links.distinct()) {
                 if (!seenUrls.add(link)) continue
                 // each dispatch resolves one host page -> direct stream
+                // through the own-extractor dispatch: hosts this plugin
+                // has an extractor for resolve there, every other host
+                // goes to the app's built-in extractors
                 runCatching {
-                    loadExtractor(link, mainUrl, subtitleCallback, callback)
+                    OwnExtractors.invoke(link, mainUrl, subtitleCallback, callback)
                 }
             }
         }

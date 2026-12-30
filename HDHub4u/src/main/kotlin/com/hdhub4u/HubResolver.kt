@@ -17,7 +17,7 @@ import java.net.URLEncoder
 /**
  * Link discovery for HDHub4u download buttons. No extraction code lives here:
  * this object only finds the real target urls and dispatches them to the
- * extractors registered in Extractor.kt (via loadExtractor).
+ * extractors registered in Extractor.kt (via the own-extractor dispatch).
  *
  * Button chain:
  *   greenmotors.??/?id=<B64>  -> page stores s('o', payload) where
@@ -208,14 +208,10 @@ object HubResolver {
             val scb: (SubtitleFile) -> Unit =
                 if (isWatch) ({ sub -> watchFired?.complete(Unit); subtitleCallback(sub) }) else subtitleCallback
             runCatching {
-                // multicloudlinks hands out per-file subdomains (new3., viking.,
-                // pixeldra., ...) that no loadExtractor prefix can match, so the
-                // page url is resolved by the extractor class directly
-                if (Regex("""(?i)multicloudlinks\.""").containsMatchIn(target)) {
-                    Multicloudlinks().getUrl(target, "$mainUrl/", scb, cb)
-                } else {
-                    loadExtractor(target, "$mainUrl/", scb, cb)
-                }
+                // own hosts resolve through the own-extractor dispatch (the
+                // multicloudlinks per-file subdomain pages included); every
+                // other host goes to the app's built-in extractor pool
+                OwnExtractors.invoke(target, "$mainUrl/", scb, cb)
             }
         }
 

@@ -551,7 +551,7 @@ open class XCloudBase : ExtractorApi() {
         // GoFile
         if (GOFILE_HOST.containsMatchIn(hop)) {
             val ok = runCatching {
-                loadExtractor(hop, referer, subtitleCallback, callback)
+                OwnExtractors.invoke(hop, referer, subtitleCallback, callback)
             }.getOrDefault(false)
             if (ok) return
             emitLink(label, hop, referer, callback)
@@ -564,7 +564,7 @@ open class XCloudBase : ExtractorApi() {
             if (finalUrl != null && finalUrl.startsWith("http")) {
                 if (!isDirectMedia(finalUrl)) {
                     val loaded = runCatching {
-                        loadExtractor(finalUrl, hop, subtitleCallback, callback)
+                        OwnExtractors.invoke(finalUrl, hop, subtitleCallback, callback)
                     }.getOrDefault(false)
                     if (loaded) return
                 }
@@ -578,7 +578,7 @@ open class XCloudBase : ExtractorApi() {
         // Odin (turnstile)
         if (ODIN_HOST.containsMatchIn(hop)) {
             val loaded = runCatching {
-                loadExtractor(hop, referer, subtitleCallback, callback)
+                OwnExtractors.invoke(hop, referer, subtitleCallback, callback)
             }.getOrDefault(false)
             if (loaded) return
             resolveViaWebView(hop, referer, label, callback)
@@ -587,7 +587,7 @@ open class XCloudBase : ExtractorApi() {
 
         // unknown host
         val loaded = runCatching {
-            loadExtractor(hop, referer, subtitleCallback, callback)
+            OwnExtractors.invoke(hop, referer, subtitleCallback, callback)
         }.getOrDefault(false)
         if (loaded) return
         if (resolveViaWebView(hop, referer, label, callback)) return
@@ -1108,7 +1108,7 @@ open class GdflixBase : ExtractorApi() {
                                     mgt(mirror)?.let { emit("Mgt", it) }
                                 }
                                 else -> runCatching {
-                                    loadExtractor(mirror, url, subtitleCallback = subtitleCallback, callback = callback)
+                                    OwnExtractors.invoke(mirror, url, subtitleCallback, callback)
                                 }
                             }
                         }
@@ -1515,7 +1515,7 @@ open class FilepressBase : ExtractorApi() {
             suspend fun emitExtractable(link: String, label: String, quality: Int) {
                 if (!link.startsWith("http") || !emitted.add(link)) return
                 runCatching {
-                    loadExtractor(link, url, subtitleCallback = subtitleCallback, callback = callback)
+                    OwnExtractors.invoke(link, url, subtitleCallback, callback)
                 }
             }
 
@@ -1796,7 +1796,7 @@ open class FilepressBase : ExtractorApi() {
             if (emitted.add(link)) {
                 resolvedTypes.add(type)
                 runCatching {
-                    loadExtractor(link, pageUrl, subtitleCallback = subtitleCallback, callback = callback)
+                    OwnExtractors.invoke(link, pageUrl, subtitleCallback, callback)
                 }
             }
         }

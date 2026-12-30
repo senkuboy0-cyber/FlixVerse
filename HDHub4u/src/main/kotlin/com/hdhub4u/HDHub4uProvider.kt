@@ -9,6 +9,7 @@ import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.AppUtils.parseJson
 import com.lagradost.cloudstream3.utils.AppUtils.toJson
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.loadExtractor
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
@@ -22,6 +23,101 @@ data class HubFile(
     /** series only: the episode this entry belongs to (routes 4KHdHub per-episode) */
     val episode: Int? = null
 )
+
+// ───────────────────────────────────────────────────────────
+// Own-extractor dispatch
+//
+// The extractors this extension ships itself. Their urls are dispatched
+// to these instances directly, so they are always resolved by the code
+// written for them and never reach the app's shared built-in extractor
+// pool. Only hosts this extension has no extractor for fall through to
+// loadExtractor (the app's own extractors).
+//
+// The match runs on the url's authority part (scheme stripped, cut at
+// the first path slash, lowercased), so domain rotations and subdomains
+// of one family all route to their own extractor while a token appearing
+// only in a path or query can never trigger a match. The hdplay4u forms
+// are matched most-specific first (.net, then any hdplay4u, then play4u)
+// so every player domain reaches its own class.
+// ───────────────────────────────────────────────────────────
+internal object OwnExtractors {
+
+    // one instance per extractor (family) this extension ships
+    private val hubCloud        = HubCloud()
+    private val hubDrive        = HubDrive()
+    private val hubCdn         = HubCdn()
+    private val goFile         = GoFile()
+    private val vidaraa        = Vidaraa()
+    private val streamTape     = StreamTape()
+    private val hdStream4u     = HdStream4u()
+    private val turboVid       = TurboVid()
+    private val watchHd        = WatchHd()
+    private val turboEmbed     = TurboEmbed()
+    private val multicloudlinks = Multicloudlinks()
+    private val gdbazar        = Gdbazar()
+    private val gdflix         = Gdflix()
+    private val filepress     = Filepress()
+    private val filebee       = Filebee()
+    private val advTape       = AdvTape()
+    private val streamWire    = StreamWire()
+    private val shaveTape     = ShaveTape()
+    private val linkrit       = Linkrit()
+    private val linkscare     = Linkscare()
+    private val hdPlayNet     = HdPlayNet()
+    private val hdPlay        = HdPlay()
+    private val play4u        = Play4u()
+    private val playDrive     = PlayDrive()
+
+    /** authority (host[:port]) of a url, lowercased */
+    private fun authority(url: String): String =
+        url.substringAfter("://", url).substringBefore('/').lowercase()
+
+    /**
+     * Url dispatch: every host this extension has its own extractor for
+     * is resolved by that extractor; any other host falls through to the
+     * shared built-in extractor pool of the app.
+     */
+    suspend fun invoke(
+        url: String,
+        referer: String?,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val h = authority(url)
+        return try {
+            when {
+                h.contains("hubcloud")         -> { hubCloud.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("hubdrive")         -> { hubDrive.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("hubcdn")          -> { hubCdn.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("gofile")          -> { goFile.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("vidaraa")         -> { vidaraa.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("ogbnequ")         -> { vidaraa.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("streamtape")      -> { streamTape.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("hdstream4u")      -> { hdStream4u.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("hubstream")       -> { turboVid.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("watchhd")         -> { watchHd.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("turboembed")      -> { turboEmbed.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("multicloudlinks") -> { multicloudlinks.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("gdbazar")         -> { gdbazar.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("gdflix")          -> { gdflix.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("filepress")      -> { filepress.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("filebee")        -> { filebee.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("advtpe")          -> { advTape.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("streamwire")     -> { streamWire.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("shavetape")      -> { shaveTape.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("linkrit")         -> { linkrit.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("linkscare")       -> { linkscare.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("hdplay4u.net")   -> { hdPlayNet.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("hdplay4u")       -> { hdPlay.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("play4u")          -> { play4u.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("playdrive")      -> { playDrive.getUrl(url, referer, subtitleCallback, callback); true }
+                else -> loadExtractor(url, referer, subtitleCallback, callback)
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+}
 
 class HDHub4uProvider : MainAPI() {
     override var mainUrl = "https://new19.hdhub4u.cl"

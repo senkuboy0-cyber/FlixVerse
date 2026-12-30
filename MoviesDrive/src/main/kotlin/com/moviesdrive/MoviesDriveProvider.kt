@@ -46,6 +46,77 @@ data class Resolved(
     val file: MdFile? = null
 )
 
+// ───────────────────────────────────────────────────────────
+// Own-extractor dispatch
+//
+// The extractors this extension ships itself. Their urls are dispatched
+// to these instances directly, so they are always resolved by the code
+// written for them and never reach the app's shared built-in extractor
+// pool. Only hosts this extension has no extractor for fall through to
+// loadExtractor (the app's own extractors).
+//
+// The match runs on the url's authority part (scheme stripped, cut at
+// the first path slash, lowercased), so domain rotations and subdomains
+// of one family (hubcloud.foo/new6.filepress.lat/...) all route to their
+// own extractor while a token appearing only in a path or query can
+// never trigger a match.
+// ───────────────────────────────────────────────────────────
+internal object OwnExtractors {
+
+    // one instance per extractor family this extension ships
+    private val hubCloud  = HubCloud()
+    private val hubDrive  = HubDrive()
+    private val vCloud    = VCloud()
+    private val gdflix    = Gdflix()
+    private val gdLink    = GdLink()
+    private val driveBot  = DriveBot()
+    private val goFile    = GoFile()
+    private val filepress = Filepress()
+    private val filebee   = Filebee()
+    private val fastxyz  = Fastxyz()
+    private val playDrive = PlayDrive()
+    private val play4u    = Play4u()
+    private val m4uPlay   = M4uPlay()
+
+    /** authority (host[:port]) of a url, lowercased */
+    private fun authority(url: String): String =
+        url.substringAfter("://", url).substringBefore('/').lowercase()
+
+    /**
+     * Url dispatch: every host this extension has its own extractor for
+     * is resolved by that extractor; any other host falls through to the
+     * shared built-in extractor pool of the app.
+     */
+    suspend fun invoke(
+        url: String,
+        referer: String?,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val h = authority(url)
+        return try {
+            when {
+                h.contains("hubcloud")  -> { hubCloud.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("hubdrive")  -> { hubDrive.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("vcloud")    -> { vCloud.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("gdflix")    -> { gdflix.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("gdlink")    -> { gdLink.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("drivebot")  -> { driveBot.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("gofile")    -> { goFile.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("filepress") -> { filepress.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("filebee")   -> { filebee.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("fastxyz")  -> { fastxyz.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("playdrive") -> { playDrive.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("play4u")    -> { play4u.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("m4uplay")   -> { m4uPlay.getUrl(url, referer, subtitleCallback, callback); true }
+                else -> loadExtractor(url, referer, subtitleCallback, callback)
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+}
+
 class MoviesDriveProvider : MainAPI() {
     override var mainUrl = "https://new8.moviesdrive.cyou"
     override var name = "MoviesDrive"
@@ -779,12 +850,12 @@ class MoviesDriveProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val files = parseJson<List<MdFile>>(data)
-        // every host link runs through loadExtractor: urls handled by this
-        // plugin's own extractors resolve there, anything else is handed to
-        // whichever built-in extractor knows the host
+        // every host link runs through the own-extractor dispatch: urls
+        // handled by this plugin's own extractors resolve there, anything
+        // else is handed to whichever built-in extractor knows the host
         files.amap { f ->
             f.links.forEach { link ->
-                runCatching { loadExtractor(normalize(link), mainUrl, subtitleCallback, callback) }
+                runCatching { OwnExtractors.invoke(normalize(link), mainUrl, subtitleCallback, callback) }
             }
         }
         return true

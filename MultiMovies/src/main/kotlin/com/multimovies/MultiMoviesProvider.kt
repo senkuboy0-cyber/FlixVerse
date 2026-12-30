@@ -22,6 +22,114 @@ data class EpisodeLink(
     val url: String = ""
 )
 
+// ───────────────────────────────────────────────────────────
+// Own-extractor dispatch
+//
+// The extractors this extension ships itself. Their urls are dispatched
+// to these instances directly, so they are always resolved by the code
+// written for them and never reach the app's shared built-in extractor
+// pool. Only hosts this extension has no extractor for (mixdrop, voe,
+// ...) fall through to loadExtractor (the app's own extractors).
+//
+// The match runs on the url's authority part (scheme stripped, cut at
+// the first path slash, lowercased), so domain rotations and subdomains
+// of one family all route to their own extractor while a token appearing
+// only in a path or query can never trigger a match.
+// ───────────────────────────────────────────────────────────
+internal object OwnExtractors {
+
+    // one instance per extractor (family) this extension ships
+    private val vidrift        = Vidrift()
+    private val vidbolt        = Vidbolt()
+    private val vidOut         = VidOut()
+    private val cineVerse      = CineVerse()
+    private val cineVerseAlt   = CineVerseAlt()
+    private val neozen         = Neozen()
+    private val hubPlay        = HubPlay()
+    private val hubPlayTv      = HubPlayTv()
+    private val vidShared      = VidSharedBase()
+    private val vsEmbedRu      = VsEmbedRu()
+    private val fileSunny      = FileSunny()
+    private val todayFiles     = TodayFiles()
+    private val vidara         = Vidara()
+    private val byseBase       = ByseBase()
+    private val byseMirror     = ByseMirror()
+    private val packedPlayer   = PackedPlayer()
+    private val streamHG       = StreamHG()
+    private val hanerix        = Hanerix()
+    private val streamHgCom    = StreamHgCom()
+    private val vibuxer        = Vibuxer()
+    private val streamTapeSite = StreamTapeSite()
+    private val abyss          = Abyss()
+    private val vidRock        = VidRock()
+    private val vidNest        = VidNest()
+    private val insertUnit     = InsertUnit()
+    private val vidfast        = Vidfast()
+    private val vidup          = Vidup()
+    private val cineSrc        = CineSrc()
+    private val vidlink        = Vidlink()
+    private val ythd          = Ythd()
+    private val vidly          = Vidly()
+    private val filmu          = Filmu()
+
+    /** authority (host[:port]) of a url, lowercased */
+    private fun authority(url: String): String =
+        url.substringAfter("://", url).substringBefore('/').lowercase()
+
+    /**
+     * Url dispatch: every host this extension has its own extractor for
+     * is resolved by that extractor; any other host falls through to the
+     * shared built-in extractor pool of the app.
+     */
+    suspend fun invoke(
+        url: String,
+        referer: String?,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val h = authority(url)
+        return try {
+            when {
+                h.contains("vidrift")        -> { vidrift.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("vidbolt")        -> { vidbolt.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("vidout")         -> { vidOut.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("rozgarlelo")     -> { cineVerse.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("cineverse")      -> { cineVerseAlt.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("neozen")         -> { neozen.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("hdplay4u.tv")   -> { hubPlayTv.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("hdplay4u")      -> { hubPlay.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("vsembed.ru")    -> { vsEmbedRu.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("vsembed")       -> { vidShared.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("filesunny")      -> { fileSunny.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("todayfiles")    -> { todayFiles.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("vidara")        -> { vidara.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("bysetayico")    -> { byseBase.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("bysebuho")      -> { byseMirror.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("morencius")     -> { packedPlayer.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("multimoviesshg") -> { streamHG.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("hanerix")       -> { hanerix.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("streamhg")      -> { streamHgCom.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("vibuxer")       -> { vibuxer.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("streamtape.site") -> { streamTapeSite.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("abyssplayer")   -> { abyss.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("vidrock")       -> { vidRock.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("vidnest")       -> { vidNest.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("insertunit")   -> { insertUnit.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("vidfast")       -> { vidfast.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("vidup")         -> { vidup.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("cinesrc")       -> { cineSrc.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("vidlink")       -> { vidlink.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("ythd")          -> { ythd.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("vidly")         -> { vidly.getUrl(url, referer, subtitleCallback, callback); true }
+                h.contains("filmu")         -> { filmu.getUrl(url, referer, subtitleCallback, callback); true }
+                else -> loadExtractor(url, referer, subtitleCallback, callback)
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+}
+
 class MultiMoviesProvider : MainAPI() {
     override var mainUrl = "https://m1.multimovies.living"
     override var name = "MultiMovies"
@@ -298,9 +406,12 @@ class MultiMoviesProvider : MainAPI() {
             val html = runCatching { app.get(episode.url, headers = ua).text }.getOrNull() ?: return false
             MultiMoviesJson.servers(html, "const watchConfig =")
         }
-        // Every server resolves at once - each one walks its own chain.
+        // Every server resolves at once - each one walks its own chain
+        // through the own-extractor dispatch: hosts this plugin has an
+        // extractor for resolve there, every other host (mixdrop, voe, ...)
+        // goes to the app's built-in extractors.
         servers.filter { it.url.startsWith("http") }.amap { server ->
-            runCatching { loadExtractor(server.url, mainUrl, subtitleCallback, callback) }
+            runCatching { OwnExtractors.invoke(server.url, mainUrl, subtitleCallback, callback) }
         }
         return true
     }

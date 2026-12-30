@@ -259,9 +259,9 @@ open class HubCloud : ExtractorApi() {
             if (href.contains("pixel.hubcloud")) continue
             runCatching {
                 when {
-                    // the Gofile button (box pages): hand it to the built-in GoFile extractor
+                    // the Gofile button (box pages): hand it to the GoFile flow of this file
                     href.contains("gofile", true) ->
-                        loadExtractor(href, doc.location().ifBlank { "https://hubcloud.mov/" }, subtitleCallback, callback)
+                        OwnExtractors.invoke(href, doc.location().ifBlank { "https://hubcloud.mov/" }, subtitleCallback, callback)
 
                     // T3 = fast server: t3dl.php 302s to a signed R2 mkv
                     text.contains("T3", true) || href.contains("t3dl.php", true) ->
@@ -558,7 +558,7 @@ class OxxFile : ExtractorApi() {
         val items = OxxPack.fetch(url) ?: return
         for (item in items) {
             for (link in item.allLinks()) {
-                runCatching { loadExtractor(link, "$host/", subtitleCallback, callback) }
+                runCatching { OwnExtractors.invoke(link, "$host/", subtitleCallback, callback) }
             }
         }
     }
@@ -597,7 +597,7 @@ class OxxFile : ExtractorApi() {
             val obj = runCatching { JSONObject(res.text) }.getOrNull() ?: continue
             if (!obj.optBoolean("success", false)) continue
             val link = obj.optString(field).takeIf { it.startsWith("http") } ?: continue
-            runCatching { loadExtractor(link, "$host/", subtitleCallback, callback) }
+            runCatching { OwnExtractors.invoke(link, "$host/", subtitleCallback, callback) }
         }
     }
 }
@@ -885,7 +885,7 @@ class StrmUp : ExtractorApi() {
                 val src = m.groupValues[1]
                 if (!src.startsWith("http")) continue
                 if (Regex("""(?i)strmup\.|/ads|doubleclick""").containsMatchIn(src)) continue
-                runCatching { loadExtractor(src, url, subtitleCallback, callback) }
+                runCatching { OwnExtractors.invoke(src, url, subtitleCallback, callback) }
             }
 
             // direct media urls on the page (jwplayer / videojs sources)
@@ -1351,7 +1351,7 @@ open class GdflixBase : ExtractorApi() {
                                     mgt(mirror)?.let { emit("Mgt", it) }
                                 }
                                 else -> runCatching {
-                                    loadExtractor(mirror, url, subtitleCallback = subtitleCallback, callback = callback)
+                                    OwnExtractors.invoke(mirror, url, subtitleCallback, callback)
                                 }
                             }
                         }
@@ -1753,12 +1753,14 @@ open class FilepressBase : ExtractorApi() {
                 )
             }
 
-            /** hand an embed / watch page to the shared extractor pool (streamwish,
-             *  doodstream, streamtape, filemoon all have built-in extractors) */
+            /** hand an embed / watch page to the own-extractor dispatch: the
+             *  dood / streamwish families resolve with this plugin's own
+             *  code, every other host (streamtape, filemoon, ...) goes to
+             *  the app's built-in extractors */
             suspend fun emitExtractable(link: String, label: String, quality: Int) {
                 if (!link.startsWith("http") || !emitted.add(link)) return
                 runCatching {
-                    loadExtractor(link, url, subtitleCallback = subtitleCallback, callback = callback)
+                    OwnExtractors.invoke(link, url, subtitleCallback, callback)
                 }
             }
 
@@ -2039,7 +2041,7 @@ open class FilepressBase : ExtractorApi() {
             if (emitted.add(link)) {
                 resolvedTypes.add(type)
                 runCatching {
-                    loadExtractor(link, pageUrl, subtitleCallback = subtitleCallback, callback = callback)
+                    OwnExtractors.invoke(link, pageUrl, subtitleCallback, callback)
                 }
             }
         }

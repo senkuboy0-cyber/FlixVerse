@@ -469,7 +469,7 @@ open class HubCloud : ExtractorApi() {
                 when {
                     // the new Gofile button (box pages): hand it to the GoFile extractor
                     href.contains("gofile", true) ->
-                        loadExtractor(href, pageUrl, subtitleCallback, callback)
+                        OwnExtractors.invoke(href, pageUrl, subtitleCallback, callback)
 
                     // T3 = fast server: t3dl.php 302s to a signed R2 mkv
                     text.contains("T3", true) || href.contains("t3dl.php", true) ->
@@ -749,7 +749,7 @@ open class HubDrive : ExtractorApi() {
                     a.attr("abs:href").ifBlank { a.attr("href") }
                 }.firstOrNull { Regex("""(?i)hubcloud\.[a-z]+/(?:drive|box)/""").containsMatchIn(it) }
                 if (inner != null) runCatching {
-                    loadExtractor(inner, url, subtitleCallback, callback)
+                    OwnExtractors.invoke(inner, url, subtitleCallback, callback)
                 }
             }
         } catch (_: Exception) {

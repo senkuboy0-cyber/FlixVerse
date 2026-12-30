@@ -573,7 +573,7 @@ open class HubCloud : ExtractorApi() {
                 when {
                     // the Gofile button (box pages): hand it to the GoFile extractor
                     href.contains("gofile", true) ->
-                        loadExtractor(href, pageUrlOf(doc), gofileSubs, callback)
+                        OwnExtractors.invoke(href, pageUrlOf(doc), gofileSubs, callback)
 
                     // T3 = fast server: t3dl.php 302s to a signed R2 mkv
                     text.contains("T3", true) || href.contains("t3dl.php", true) ->
@@ -1018,7 +1018,7 @@ open class HubDrive : ExtractorApi() {
                     a.attr("abs:href").ifBlank { a.attr("href") }
                 }.firstOrNull { Regex("""(?i)hubcloud\.[a-z]+/(?:drive|box|video)/""").containsMatchIn(it) }
                 if (inner != null) runCatching {
-                    loadExtractor(inner, url, subtitleCallback, callback)
+                    OwnExtractors.invoke(inner, url, subtitleCallback, callback)
                 }
             }
         } catch (_: Exception) {
@@ -1388,7 +1388,7 @@ open class GdflixBase : ExtractorApi() {
                                     mgt(mirror)?.let { emit("Mgt", it) }
                                 }
                                 else -> runCatching {
-                                    loadExtractor(mirror, url, subtitleCallback = subtitleCallback, callback = callback)
+                                    OwnExtractors.invoke(mirror, url, subtitleCallback, callback)
                                 }
                             }
                         }
@@ -1795,7 +1795,7 @@ open class FilepressBase : ExtractorApi() {
             suspend fun emitExtractable(link: String, label: String, quality: Int) {
                 if (!link.startsWith("http") || !emitted.add(link)) return
                 runCatching {
-                    loadExtractor(link, url, subtitleCallback = subtitleCallback, callback = callback)
+                    OwnExtractors.invoke(link, url, subtitleCallback, callback)
                 }
             }
 
@@ -2076,7 +2076,7 @@ open class FilepressBase : ExtractorApi() {
             if (emitted.add(link)) {
                 resolvedTypes.add(type)
                 runCatching {
-                    loadExtractor(link, pageUrl, subtitleCallback = subtitleCallback, callback = callback)
+                    OwnExtractors.invoke(link, pageUrl, subtitleCallback, callback)
                 }
             }
         }

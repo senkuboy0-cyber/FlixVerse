@@ -177,7 +177,7 @@ suspend fun emitFastdokanHost(
         val target = if (url.contains("gdlink", true)) {
             resolveFinalUrl(url, referer) ?: url
         } else url
-        loadExtractor(target, referer, subtitleCallback, callback)
+        OwnExtractors.invoke(target, referer, subtitleCallback, callback)
     }
 }
 
@@ -423,7 +423,7 @@ suspend fun emitMirrors(
         // while it still serves, otherwise it falls back to the guest-account api flow
         suspend {
             gofileUrl?.let {
-                runCatching { loadExtractor(unescapeHtml(it), "$DLDOKAN_BIZ/file/$token", subtitleCallback, callback) }
+                runCatching { OwnExtractors.invoke(unescapeHtml(it), "$DLDOKAN_BIZ/file/$token", subtitleCallback, callback) }
             }
         },
         // Buzzheavier: page url -> the extractor resolves the htmx download step
