@@ -429,14 +429,14 @@
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/VegaMovieZ.cs3",
         "status": 1,
-        "version": 1,
+        "version": 2,
         "name": "VegaMovieZ",
         "internalName": "VegaMovieZ",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "VegaMovieZ Movies and Series (all qualities, TMDB artwork + episode info)",
-        "fileSize": 186090,
+        "fileSize": 187772,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
         "language": "hi",
         "tvTypes": [
@@ -446,6 +446,6 @@
         ],
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/VegaMovieZ/icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-eb598e28be89a97c0a3787a443feaf73f9f59fc02df6e3b732332825488b406d"
+        "fileHash": "sha256-7e43703d0bded098cb3a997ea90bec5c33610dcda3d7bf2c4dd0d03778a79f75"
     }
 ]
