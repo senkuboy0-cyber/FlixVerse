@@ -26,10 +26,10 @@ class AniVortexProvider : MainAPI() {
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries, TvType.Anime, TvType.AnimeMovie)
 
     /**
-     * mainPage data formats:
-     *   "home|movie_series|recent_movies"  - a home section of a catalog
+     * mainPage data formats - both are cursor paginated:
+     *   "home|movie_series|recent_movies"  - a home catalog section
      *   "home|anime|latest_anime"
-     *   "ott|netflix"                       - an ott platform list (cursor paginated)
+     *   "ott|netflix"                       - an ott platform list
      */
     override val mainPage = mainPageOf(
         "home|movie_series|recent_movies" to "Recently Added Movies",
@@ -42,13 +42,13 @@ class AniVortexProvider : MainAPI() {
 
     companion object {
         /**
-         * Cursor pagination of the ott title lists. CloudStream pages with
-         * integers, the API with cursors: page 1 needs no cursor; every
-         * fetched page's next_cursor becomes the cursor of the next page.
-         * (data -> page -> cursor-to-fetch-that-page)
+         * Cursor pagination of the mainpage lists (ott platforms, catalog
+         * sections). CloudStream pages with integers, the API with cursors:
+         * page 1 needs no cursor; every fetched page's next_cursor becomes
+         * the cursor of the next page. (data -> page -> cursor-to-fetch-that-page)
          * Mainpage sections load concurrently, hence the concurrent map.
          */
-        private val ottCursors =
+        private val pageCursors =
             java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.ConcurrentHashMap<Int, String>>()
 
         /** numeric pixel quality of a playback source ("1080,720,480" -> 1080) */
@@ -73,31 +73,33 @@ class AniVortexProvider : MainAPI() {
         when (parts.firstOrNull()) {
             "ott" -> {
                 val slug = parts.getOrNull(1) ?: "netflix"
-                val result = ottPage(request.data, slug, page)
+                val result = cursorPage(request.data, page) { AniVortexApi.ottTitles(slug, it) }
                 items = result.first
                 hasMore = result.second
             }
             else -> {
                 val catalog = parts.getOrNull(1) ?: "movie_series"
                 val sectionKey = parts.getOrNull(2) ?: ""
-                items = AniVortexApi.home(catalog)
-                    .firstOrNull { it.key.equals(sectionKey, ignoreCase = true) }
-                    ?.items.orEmpty()
-                    .mapNotNull { it.toSearch() }
-                // home sections are fixed lists - no pagination
-                hasMore = false
+                val result = cursorPage(request.data, page) { AniVortexApi.sectionTitles(catalog, sectionKey, it) }
+                items = result.first
+                hasMore = result.second
             }
         }
         return newHomePageResponse(HomePageList(request.name, items), hasMore)
     }
 
     /**
-     * One integer page of an ott platform list. Cursors are walked
-     * sequentially (page 1 needs none); a jump to an unknown page walks from
-     * the closest known one, so sequential browsing stays a single request.
+     * One integer page of a cursor-paged list (ott platform or catalog
+     * section). Cursors are walked sequentially (page 1 needs none); a jump
+     * to an unknown page walks from the closest known one, so sequential
+     * browsing stays a single request.
      */
-    private suspend fun ottPage(data: String, slug: String, page: Int): Pair<List<SearchResponse>, Boolean> {
-        val cursors = ottCursors.getOrPut(data) {
+    private suspend fun cursorPage(
+        data: String,
+        page: Int,
+        fetchPage: suspend (String?) -> AniVortexApi.CardPage?
+    ): Pair<List<SearchResponse>, Boolean> {
+        val cursors = pageCursors.getOrPut(data) {
             java.util.concurrent.ConcurrentHashMap<Int, String>()
         }
 
@@ -108,14 +110,14 @@ class AniVortexProvider : MainAPI() {
             while (known > 1 && !cursors.containsKey(known)) known--
             // walk the missing pages silently
             for (p in known until page) {
-                val walk = AniVortexApi.ottTitles(slug, cursors[p]) ?: return emptyList<SearchResponse>() to false
+                val walk = fetchPage(cursors[p]) ?: return emptyList<SearchResponse>() to false
                 val next = walk.nextCursor ?: return emptyList<SearchResponse>() to false
                 cursors[p + 1] = next
             }
             cursor = cursors[page] ?: return emptyList<SearchResponse>() to false
         }
 
-        val result = AniVortexApi.ottTitles(slug, cursor) ?: return emptyList<SearchResponse>() to false
+        val result = fetchPage(cursor) ?: return emptyList<SearchResponse>() to false
         val items = result.items.mapNotNull { it.toSearch() }
         if (result.hasMore) {
             result.nextCursor?.let { cursors[page + 1] = it }

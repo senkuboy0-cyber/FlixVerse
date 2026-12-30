@@ -363,31 +363,29 @@ object AniVortexApi {
     private fun JSONArray.cards(): List<Card> =
         (0 until length()).mapNotNull { optJSONObject(it)?.toCard() }
 
-    /** one home section: (key, title, items) */
-    data class HomeSection(val key: String, val title: String, val items: List<Card>)
-
-    suspend fun home(catalog: String): List<HomeSection> {
-        val root = signedGet(
-            "/api/v1/catalog/home",
-            mapOf("catalog" to catalog, "include_adult" to "false")
-        ) ?: return emptyList()
-        val sections = root.optJSONArray("sections") ?: return emptyList()
-        return (0 until sections.length()).mapNotNull { i ->
-            val s = sections.optJSONObject(i) ?: return@mapNotNull null
-            val key = s.optString("key").takeIf { it.isNotBlank() } ?: return@mapNotNull null
-            HomeSection(key, s.optString("title").ifBlank { key }, s.optJSONArray("items")?.cards() ?: emptyList())
-        }
-    }
+    /** one cursor-paged list of cards (ott platform list, catalog section) */
+    data class CardPage(val items: List<Card>, val hasMore: Boolean, val nextCursor: String?)
 
     /** one page of an ott platform's titles */
-    data class OttPage(val items: List<Card>, val hasMore: Boolean, val nextCursor: String?)
-
-    suspend fun ottTitles(slug: String, cursor: String?): OttPage? {
+    suspend fun ottTitles(slug: String, cursor: String?): CardPage? {
         val params = mutableMapOf("limit" to "30", "include_adult" to "false")
         if (!cursor.isNullOrBlank()) params["cursor"] = cursor
         val root = signedGet("/api/v1/catalog/ott-platforms/$slug/titles", params) ?: return null
         val page = root.optJSONObject("page")
-        return OttPage(
+        return CardPage(
+            root.optJSONArray("items")?.cards() ?: emptyList(),
+            page?.optBoolean("has_more", false) == true,
+            page?.optString("next_cursor")?.takeIf { it.isNotBlank() }
+        )
+    }
+
+    /** one page of a home catalog section's titles */
+    suspend fun sectionTitles(catalog: String, sectionKey: String, cursor: String?): CardPage? {
+        val params = mutableMapOf("limit" to "30", "include_adult" to "false", "catalog" to catalog)
+        if (!cursor.isNullOrBlank()) params["cursor"] = cursor
+        val root = signedGet("/api/v1/catalog/sections/$sectionKey/titles", params) ?: return null
+        val page = root.optJSONObject("page")
+        return CardPage(
             root.optJSONArray("items")?.cards() ?: emptyList(),
             page?.optBoolean("has_more", false) == true,
             page?.optString("next_cursor")?.takeIf { it.isNotBlank() }
