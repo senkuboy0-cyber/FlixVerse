@@ -63,8 +63,8 @@ object AniVortexApi {
     /** the client identity the official app registers with */
     private const val PLATFORM = "android"
     private const val PACKAGE_NAME = "app.anivortex.mobile"
-    private const val VERSION_NAME = "5.0.1"
-    private const val VERSION_CODE = 503
+    private const val VERSION_NAME = "5.0.2"
+    private const val VERSION_CODE = 505
 
     // ---------------- credentials ----------------
 
