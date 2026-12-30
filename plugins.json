@@ -2,7 +2,7 @@
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/AniVortex.cs3",
         "status": 1,
-        "version": 5,
+        "version": 6,
         "name": "AniVortex",
         "internalName": "AniVortex",
         "authors": [
@@ -20,7 +20,7 @@
         ],
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/AniVortex/icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-b74bb2fab61d6ae19e1f162a8dc72d3295fb1209ff154e5c05fbd4a697a9468f"
+        "fileHash": "sha256-5ba7bb239d1eaf2f4a94ea15f1ea736e34c13c8efa8cbd3238ea1ba873bdf60f"
     },
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/CastleTv.cs3",
