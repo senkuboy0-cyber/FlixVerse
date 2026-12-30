@@ -670,6 +670,60 @@ class VegaMovieZProvider : MainAPI() {
 
     // ---------------- Links ----------------
 
+    // The extractors this extension ships itself. Their urls are dispatched
+    // to these instances directly, so they are always resolved by the code
+    // written for them and never fall through to the app's shared pool.
+    private val hubCloud  = HubCloud()
+    private val vCloud    = VCloud()
+    private val hubDrive  = HubDrive()
+    private val gdflix    = Gdflix()
+    private val gdLink    = GdLink()
+    private val driveBot  = DriveBot()
+    private val goFile    = GoFile()
+    private val filepress = Filepress()
+    private val filebee   = Filebee()
+    private val fastxyz   = Fastxyz()
+    private val fastDl    = FastDl()
+    private val vegaPlay  = VegaPlay()
+    private val playDrive = PlayDrive()
+    private val play4u    = Play4u()
+    private val m4uPlay   = M4uPlay()
+
+    /**
+     * Url dispatch: every host this extension has its own extractor for is
+     * resolved by that extractor; any other host falls through to the
+     * shared extractor pool of the app.
+     */
+    private suspend fun invokeExtractor(
+        url: String,
+        referer: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        return try {
+            when {
+                url.contains("hubcloud", true)  -> { hubCloud.getUrl(url, referer, subtitleCallback, callback); true }
+                url.contains("vcloud", true)    -> { vCloud.getUrl(url, referer, subtitleCallback, callback); true }
+                url.contains("hubdrive", true)  -> { hubDrive.getUrl(url, referer, subtitleCallback, callback); true }
+                url.contains("gdflix", true)    -> { gdflix.getUrl(url, referer, subtitleCallback, callback); true }
+                url.contains("gdlink", true)    -> { gdLink.getUrl(url, referer, subtitleCallback, callback); true }
+                url.contains("drivebot", true)  -> { driveBot.getUrl(url, referer, subtitleCallback, callback); true }
+                url.contains("gofile", true)    -> { goFile.getUrl(url, referer, subtitleCallback, callback); true }
+                url.contains("filepress", true) -> { filepress.getUrl(url, referer, subtitleCallback, callback); true }
+                url.contains("filebee", true)   -> { filebee.getUrl(url, referer, subtitleCallback, callback); true }
+                url.contains("fastxyz", true)   -> { fastxyz.getUrl(url, referer, subtitleCallback, callback); true }
+                url.contains("fastdl", true)    -> { fastDl.getUrl(url, referer, subtitleCallback, callback); true }
+                url.contains("vegaplay", true)  -> { vegaPlay.getUrl(url, referer, subtitleCallback, callback); true }
+                url.contains("playdrive", true) -> { playDrive.getUrl(url, referer, subtitleCallback, callback); true }
+                url.contains("play4u", true)    -> { play4u.getUrl(url, referer, subtitleCallback, callback); true }
+                url.contains("m4uplay", true)   -> { m4uPlay.getUrl(url, referer, subtitleCallback, callback); true }
+                else -> loadExtractor(url, referer, subtitleCallback, callback)
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -680,7 +734,7 @@ class VegaMovieZProvider : MainAPI() {
         files.amap { f ->
             f.links.forEach { link ->
                 runCatching {
-                    loadExtractor(HostFix.fix(link), mainUrl, subtitleCallback, callback)
+                    invokeExtractor(HostFix.fix(link), mainUrl, subtitleCallback, callback)
                 }
             }
         }
