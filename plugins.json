@@ -25,14 +25,14 @@
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/CastleTv.cs3",
         "status": 1,
-        "version": 53,
+        "version": 54,
         "name": "CastleTv",
         "internalName": "CastleTv",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "Castle TV Movies and Series Provider",
-        "fileSize": 214681,
+        "fileSize": 217621,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
         "language": "hi",
         "tvTypes": [
@@ -41,7 +41,7 @@
         ],
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/CastleTv/icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-a21731032cdc81e89afb0a52fd2de2d8844f8099ec3663963fe1749bca193fc5"
+        "fileHash": "sha256-96e4a3a26d33adac3e62f6972dd08a72d310cc84d4bec78ace910dc5d41314d6"
     },
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/CineStream.cs3",
