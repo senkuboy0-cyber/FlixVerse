@@ -16,18 +16,24 @@ import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
 // ===================== API client =====================
+// Mirrors the MovieBox 4.0.04.1127.03 app gateway: visitor-login bearer token, HmacMD5 "|2|"
+// signatures, minimal x-client-info, withheld address (x-forwarded-for: unknown) and a
+// CloudFront-Viewer-Address "profile" (an IP in NL/DE/ES/BD) that the server uses as the
+// client region for link endpoints (play-info/v2, resource/v2, resource-position/v2).
+// Without a working profile those endpoints answer with a throttled 15-minute preview
+// or 23-second notice instead of the real streams (Indian addresses are throttled now).
 object MovieBoxApi {
     val HOST_POOL = listOf(
-        "https://api3.aoneroom.com",
-        "https://api4.aoneroom.com",
+        "https://api6.aoneroom.com",
         "https://api4sg.aoneroom.com",
         "https://api5.aoneroom.com",
-        "https://api6.aoneroom.com",
+        "https://api4.aoneroom.com",
+        "https://api3.aoneroom.com",
         "https://api7.aoneroom.com",
         "https://apig.inmoviebox.com",
     )
     const val HOST_KEY = "moviebox_host"
-    private const val TOKEN_KEY = "moviebox_bearer_token_v4"
+    private const val TOKEN_KEY = "moviebox_bearer_token_v5"
     const val BFF = "/wefeed-mobile-bff"
 
     var sharedPref: SharedPreferences? = null
@@ -38,76 +44,79 @@ object MovieBoxApi {
     )
     private val deviceId: String = ByteArray(16).also { SecureRandom().nextBytes(it) }
         .joinToString("") { "%02x".format(it) }
-    private val gaid: String = (1..4).joinToString("-") {
-        ByteArray(4).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
-    }
+    private val gaid: String = java.util.UUID.randomUUID().toString()
     // APK certificate stamp (x-client-build): the server accepts any valid-looking stamp.
     private const val CERT_SHA256 = "03d4b741632d136bc23e2de4c6adcdb7712f1980b619c183221801730bbd0410"
     private const val BUILD_SALT = "oneroom"
-    // Indian IP prefixes: play-info and resource serve their FULL stream/resource list only to
-    // requests that carry an Indian x-forwarded-for; anything else gets 23-second placeholders.
-    private val ipPrefixes = listOf(
-        "103.241", "49.36", "117.195", "106.198", "122.162",
-        "157.32", "182.70", "103.58", "27.60", "59.90"
+
+    // CloudFront viewer profiles (network prefixes of the countries the app's patch uses).
+    // The :443 suffix matches how CloudFront reports the viewer address.
+    private val VIEWER_NETWORKS = linkedMapOf(
+        "NL" to "145.112.0", "DE" to "53.128.0", "ES" to "83.48.0", "BD" to "114.130.128",
     )
-    @Volatile private var bearerToken: String? = null
+    private val viewerHost: Int = SecureRandom().nextInt(254) + 1
+    fun viewerAddress(country: String): String? =
+        VIEWER_NETWORKS[country]?.let { "$it.$viewerHost:443" }
+
+    private val tokens = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     val preferredHost: String
         get() = sharedPref?.getString(HOST_KEY, HOST_POOL[0])?.takeIf { it in HOST_POOL } ?: HOST_POOL[0]
 
     private fun hostOrder(): List<String> = listOf(preferredHost) + HOST_POOL.filter { it != preferredHost }
 
-    // ---------- signing ----------
+    // ---------- signing (GatewaySignature of the app) ----------
     private fun md5(input: ByteArray): String =
         MessageDigest.getInstance("MD5").digest(input).joinToString("") { "%02x".format(it) }
 
-    private fun clientToken(): String {
-        val ts = System.currentTimeMillis().toString()
-        return "$ts,${md5(ts.reversed().toByteArray())}"
-    }
+    private fun clientToken(ts: Long): String = "$ts,${md5(ts.toString().reversed().toByteArray())}"
 
     private fun buildTag(tsMillis: Long): String {
-        val stamp = "${tsMillis / 1000}${"%03d".format(tsMillis % 1000)}000${SecureRandom().nextInt(1000)}"
+        val stamp = "${tsMillis / 1000}${"%06d".format((tsMillis % 1000) * 1000)}${SecureRandom().nextInt(1000)}"
         return "$stamp.${md5("$CERT_SHA256$BUILD_SALT$stamp".toByteArray(Charsets.UTF_8))}"
     }
 
-    private fun spoofedIp(): String =
-        "${ipPrefixes.random()}.${SecureRandom().nextInt(253) + 1}.${SecureRandom().nextInt(253) + 1}"
+    /** The app signs the path with the query sorted by key, values as sent. */
+    private fun canonicalPath(path: String): String {
+        val i = path.indexOf('?')
+        if (i < 0) return path
+        val params = path.substring(i + 1).split("&").filter { it.isNotEmpty() }
+            .sortedBy { it.substringBefore('=') }
+        return path.substring(0, i + 1) + params.joinToString("&")
+    }
 
-    private fun signature(method: String, contentType: String, url: String, body: String?): String {
-        val ts = System.currentTimeMillis()
-        val parsed = Uri.parse(url)
-        val query = parsed.queryParameterNames.sorted().joinToString("&") { key ->
-            parsed.getQueryParameters(key).joinToString("&") { "$key=$it" }
-        }
-        val path = (parsed.path ?: "") + if (query.isNotEmpty()) "?$query" else ""
+    private fun signature(method: String, path: String, body: String?, ts: Long): String {
         val bytes = body?.toByteArray(Charsets.UTF_8)
-        val bodyHash = bytes?.let { md5(if (it.size > 102400) it.copyOfRange(0, 102400) else it) } ?: ""
-        val canonical = "${method.uppercase()}\napplication/json\n$contentType\n${bytes?.size ?: ""}\n$ts\n$bodyHash\n$path"
+        val canonical = "${method.uppercase()}\napplication/json\napplication/json\n${bytes?.size ?: ""}\n$ts\n${bytes?.let { md5(it) } ?: ""}\n${canonicalPath(path)}"
         val mac = Mac.getInstance("HmacMD5").apply { init(SecretKeySpec(secretKey, "HmacMD5")) }
         return "$ts|2|${base64Encode(mac.doFinal(canonical.toByteArray(Charsets.UTF_8)))}"
     }
 
-    private fun headers(method: String, url: String, body: String?, token: String?): Map<String, String> {
-        val contentType = if (body != null) "application/json; charset=utf-8" else "application/json"
-        val build = buildTag(System.currentTimeMillis())
+    /** URL -> "/path?query" (the signature is over the path, never the host). */
+    private fun pathOf(url: String): String = "/" + url.substringAfter("://").substringAfter("/", "")
+
+    private fun headers(method: String, url: String, body: String?, token: String?, viewer: String?): Map<String, String> {
+        val ts = System.currentTimeMillis()
+        val build = buildTag(ts)
         val h = mutableMapOf(
             "user-agent" to APP_USER_AGENT,
             "accept" to "application/json",
-            "content-type" to contentType,
-            "x-client-token" to clientToken(),
-            "x-tr-signature" to signature(method, contentType, url, body),
+            "content-type" to "application/json",
+            "x-client-token" to clientToken(ts),
+            "x-tr-signature" to signature(if (body == null) "GET" else "POST", pathOf(url), body, ts),
             "x-client-build" to build,
-            "x-client-info" to """{"package_name":"com.community.oneroom","version_name":"4.0.01.0813.03","version_code":50020120,"os":"android","os_version":"13","install_ch":"ps","device_id":"$deviceId","install_store":"ps","gaid":"$gaid","brand":"Redmi","model":"23078RKD5C","system_language":"en","net":"NETWORK_WIFI","region":"IN","timezone":"Asia/Kolkata","sp_code":"40401","X-Play-Mode":"2","X-Client-Build":"$build"}""",
+            "x-client-info" to """{"device_id":"$deviceId","os_version":"13","gaid":"$gaid","package_name":"com.community.oneroom","version_code":50020134,"sp_code":"","X-Client-Build":"$build"}""",
             "x-client-status" to "0",
-            // Without this Indian client IP the API answers with 23-second placeholders everywhere
-            "x-forwarded-for" to spoofedIp(),
+            // The gateway only serves real streams to an address it cannot place; the region
+            // comes from CloudFront-Viewer-Address instead (see viewerAddress).
+            "x-forwarded-for" to "unknown",
         )
+        viewer?.let { v -> viewerAddress(v)?.let { h["CloudFront-Viewer-Address"] = it } }
         if (!token.isNullOrBlank()) h["Authorization"] = "Bearer $token"
         return h
     }
 
-    // ---------- token ----------
+    // ---------- token (visitor-login, like the app's GatewayClient) ----------
     private fun jwtExpiry(token: String): Long = try {
         val part = token.split(".")[1].replace('-', '+').replace('_', '/')
         val padded = part + "=".repeat((4 - part.length % 4) % 4)
@@ -117,51 +126,45 @@ object MovieBoxApi {
     private fun isValid(token: String?): Boolean =
         !token.isNullOrBlank() && jwtExpiry(token) > System.currentTimeMillis() / 1000 + 3600
 
-    private fun saveFromHeader(xUser: String?) {
-        if (xUser.isNullOrBlank()) return
-        val token = runCatching { mapper.readTree(xUser)["token"]?.asText() }.getOrNull()
-        if (isValid(token)) {
-            bearerToken = token
-            sharedPref?.edit()?.putString(TOKEN_KEY, token)?.apply()
+    /** POST /wefeed-mobile-bff/user-api/visitor-login with body {} -> data.token (~90 days), cached per host. */
+    private suspend fun tokenFor(host: String): String? {
+        tokens[host]?.takeIf { isValid(it) }?.let { return it }
+        if (host == preferredHost) {
+            sharedPref?.getString(TOKEN_KEY, null)?.takeIf { isValid(it) }?.let { tokens[host] = it; return it }
         }
+        val path = "$BFF/user-api/visitor-login"
+        return try {
+            val res = app.post("$host$path", headers = headers("POST", "$host$path", "{}", null, null),
+                requestBody = "{}".toRequestBody("application/json".toMediaType()))
+            val token = runCatching { mapper.readTree(res.text)["data"]?.get("token")?.asText() }.getOrNull()
+            if (isValid(token)) {
+                tokens[host] = token!!
+                if (host == preferredHost) sharedPref?.edit()?.putString(TOKEN_KEY, token)?.apply()
+                token
+            } else null
+        } catch (_: Exception) { null }
     }
 
-    private fun clearToken() {
-        bearerToken = null
-        sharedPref?.edit()?.remove(TOKEN_KEY)?.apply()
+    private fun clearToken(host: String) {
+        tokens.remove(host)
+        if (host == preferredHost) sharedPref?.edit()?.remove(TOKEN_KEY)?.apply()
     }
 
-    /** Cached anonymous JWT (~90 days). A fresh one comes from the x-user header of the home feed. */
-    suspend fun token(): String? {
-        if (isValid(bearerToken)) return bearerToken
-        sharedPref?.getString(TOKEN_KEY, null)?.takeIf { isValid(it) }?.let { bearerToken = it; return it }
-        for (host in hostOrder()) {
-            try {
-                val url = "$host$BFF/tab-operating?page=1&tabId=0&version="
-                val res = app.get(url, headers = headers("GET", url, null, null))
-                saveFromHeader(res.headers["x-user"])
-                if (isValid(bearerToken)) return bearerToken
-            } catch (_: Exception) { }
-        }
-        return null
-    }
-
-    // ---------- requests (host failover + token refresh) ----------
-    private suspend fun request(path: String, body: String?, auth: Boolean): JsonNode? {
+    // ---------- requests (host failover + token refresh + viewer profile) ----------
+    private suspend fun request(path: String, body: String?, auth: Boolean, viewer: String? = null): JsonNode? {
         for (attempt in 0..1) {
-            val token = if (auth) token() else null
             for (host in hostOrder()) {
+                val token = if (auth) tokenFor(host) else null
                 val url = host + path
                 try {
-                    val h = headers(if (body == null) "GET" else "POST", url, body, token)
+                    val h = headers(if (body == null) "GET" else "POST", url, body, token, viewer)
                     val res = if (body == null) app.get(url, headers = h)
                     else app.post(url, headers = h, requestBody = body.toRequestBody("application/json".toMediaType()))
-                    saveFromHeader(res.headers["x-user"])
-                    if (res.code == 401 || res.code == 441) { clearToken(); break }
-                    if (res.code >= 500 || res.code == 403) continue
+                    if (res.code == 401 || res.code == 441) { clearToken(host); break }
+                    if (res.code >= 500 || res.code == 403 || res.code == 440) continue
                     val root = mapper.readTree(res.text)
                     val code = root["code"]?.asInt() ?: 0
-                    if (code == 401 || code == 441) { clearToken(); break }
+                    if (code == 401 || code == 441) { clearToken(host); break }
                     return root["data"]
                 } catch (_: Exception) { continue }
             }
@@ -169,7 +172,7 @@ object MovieBoxApi {
         return null
     }
 
-    suspend fun get(path: String, auth: Boolean = true): JsonNode? = request(path, null, auth)
+    suspend fun get(path: String, auth: Boolean = true, viewer: String? = null): JsonNode? = request(path, null, auth, viewer)
     suspend fun post(path: String, body: Any, auth: Boolean = true): JsonNode? =
         request(path, mapper.writeValueAsString(body), auth)
 
@@ -187,14 +190,20 @@ object MovieBoxApi {
     suspend fun subject(id: String) = get("$BFF/subject-api/get?subjectId=$id")
     suspend fun seasonInfo(id: String) = get("$BFF/subject-api/season-info?subjectId=$id")
 
+    /** Legacy list (v1): still used for episode titles only. */
     suspend fun resourceList(id: String, se: Int, ep: Int, page: Int, perPage: Int, resolution: Int) =
         get("$BFF/subject-api/resource?subjectId=$id&se=$se&ep=$ep&page=$page&perPage=$perPage&all=0&pagerMode=0&resolution=$resolution")
 
-    suspend fun resourcePosition(id: String, resourceId: String) =
-        get("$BFF/subject-api/resource-position?subjectId=$id&resourceId=$resourceId&failUrl=x&failCode=404&resourceNum=0")
+    /** Direct-file rows of one episode; every height when resolution=0, plus collectionResolutions. */
+    suspend fun resourceV2(id: String, se: Int, ep: Int, resolution: Int, viewer: String?) =
+        get("$BFF/subject-api/resource/v2?subjectId=$id&page=1&perPage=8&all=0&startPosition=1&endPosition=1&pagerMode=2&resolution=$resolution&se=$se&epFrom=$ep&epTo=$ep", viewer = viewer)
 
-    suspend fun playInfo(id: String, se: Int, ep: Int) =
-        get("$BFF/subject-api/play-info?subjectId=$id&se=$se&ep=$ep")
+    /** Real signed link of a row (the list itself can answer with an empty placeholder). */
+    suspend fun resourcePositionV2(id: String, resourceId: String, viewer: String?) =
+        get("$BFF/subject-api/resource-position/v2?subjectId=$id&resourceId=$resourceId&failUrl=x&failCode=404&resourceNum=0", viewer = viewer)
+
+    suspend fun playInfoV2(id: String, se: Int, ep: Int, viewer: String?) =
+        get("$BFF/subject-api/play-info/v2?subjectId=$id&se=$se&ep=$ep&isVip=true", viewer = viewer)
 
     suspend fun streamCaptions(id: String, streamId: String) =
         get("$BFF/subject-api/get-stream-captions?subjectId=$id&streamId=$streamId")
@@ -204,6 +213,26 @@ object MovieBoxApi {
 
     suspend fun recommendations(id: String, kind: String) =
         post("$BFF/subject-api/$kind", mapOf("subjectId" to id, "page" to 1, "perPage" to 12))
+
+    /**
+     * One loadLinks call: keeps the CloudFront-Viewer-Address profile that returned real
+     * streams and tries the others only while the answers stay throttled/withheld.
+     */
+    class LinkSession {
+        private var viewer: String? = null
+
+        private fun order(): List<String?> =
+            listOfNotNull(viewer) + listOf("NL", "DE", "ES", "BD").filter { it != viewer }
+
+        /** First profile whose answer passes [good]; the winning profile is reused afterwards. */
+        suspend fun <T> find(call: suspend (String?) -> T?, good: (T?) -> Boolean): T? {
+            for (v in order()) {
+                val answer = runCatching { call(v) }.getOrNull()
+                if (good(answer)) { viewer = v; return answer }
+            }
+            return null
+        }
+    }
 }
 
 // ===================== Website API (h5) =====================
@@ -259,11 +288,14 @@ object MovieBoxWeb {
 }
 
 // ===================== TV app API (MovieBox TV) =====================
-// tv.aoneroom.com: real MP4 (bcdnt) + DASH/HLS (sacdn, CloudFront signCookie). No dubs list: call it with app dub IDs.
+// tv.aoneroom.com: real MP4 (bcdnt) + DASH/HLS (sbcdn, Edge-Cache signCookie). No dubs list: call it with app dub IDs.
+// Signed exactly like the mobile gateway (the TV app 4.0.04 does the same): "|2|" signatures,
+// minimal client info, visitor-login token. No viewer profile needed: the TV BFF answers
+// full-length files to the plain withheld address.
 object MovieBoxTv {
     private const val BASE = "https://tv.aoneroom.com"
     private const val BFF = "/wefeed-tv-bff"
-    private const val TOKEN_KEY = "moviebox_tv_token_v1"
+    private const val TOKEN_KEY = "moviebox_tv_token_v2"
     const val UA = "okhttp/4.12.0"
 
     private val secretKey = base64DecodeArray(
@@ -271,35 +303,35 @@ object MovieBoxTv {
     )
     private val deviceId: String = ByteArray(8).also { SecureRandom().nextBytes(it) }
         .joinToString("") { "%02x".format(it) }
+    private val gaid: String = java.util.UUID.randomUUID().toString()
     @Volatile private var token: String? = null
 
     private fun md5(input: ByteArray): String =
         MessageDigest.getInstance("MD5").digest(input).joinToString("") { "%02x".format(it) }
 
-    /** Every request carries host=api6.aoneroom.com, and it is part of the signature. */
-    private fun url(path: String, params: Map<String, String>): Pair<String, String> {
-        val all = (params + ("host" to "api6.aoneroom.com")).toSortedMap()
-        val signed = all.entries.joinToString("&") { "${it.key}=${it.value}" }
-        val query = all.entries.joinToString("&") { "${it.key}=${Uri.encode(it.value)}" }
-        return "$BASE$path?$query" to "$path?$signed"
+    private fun buildTag(ts: Long): String {
+        val stamp = "${ts / 1000}${"%06d".format((ts % 1000) * 1000)}${SecureRandom().nextInt(1000)}"
+        return "$stamp.${md5("03d4b741632d136bc23e2de4c6adcdb7712f1980b619c183221801730bbd0410oneroom$stamp".toByteArray(Charsets.UTF_8))}"
     }
 
-    private fun headers(method: String, signPath: String, body: String?): Map<String, String> {
+    private fun headers(method: String, path: String, body: String?, tok: String?): Map<String, String> {
         val ts = System.currentTimeMillis()
         val bytes = body?.toByteArray(Charsets.UTF_8)
-        val canonical = "$method\napplication/json\napplication/json\n${bytes?.size ?: ""}\n$ts\n${bytes?.let { md5(it) } ?: ""}\n$signPath"
+        val canonical = "$method\napplication/json\napplication/json\n${bytes?.size ?: ""}\n$ts\n${bytes?.let { md5(it) } ?: ""}\n$path"
         val mac = Mac.getInstance("HmacMD5").apply { init(SecretKeySpec(secretKey, "HmacMD5")) }
-        val t = ts.toString()
+        val build = buildTag(ts)
         val h = mutableMapOf(
             "User-Agent" to UA,
             "Accept" to "application/json",
             "Content-Type" to "application/json",
-            "x-tr-signature" to "$ts|1|${base64Encode(mac.doFinal(canonical.toByteArray(Charsets.UTF_8)))}",
-            "X-Client-Token" to "$t,${md5(t.reversed().toByteArray())}",
-            "X-Client-Info" to """{"package_name":"com.movieboxtv.app","version_name":"1.1.9.0820.03","version_code":1010908203,"os":"android","os_version":"14","device_id":"$deviceId","brand":"samsung","model":"SM-S918B","system_language":"en","net":"wifi","region":"US","timezone":"UTC","sp_code":"US"}""",
-            "X-Client-Status" to "1",
+            "x-tr-signature" to "$ts|2|${base64Encode(mac.doFinal(canonical.toByteArray(Charsets.UTF_8)))}",
+            "X-Client-Token" to "$ts,${md5(ts.toString().reversed().toByteArray())}",
+            "X-Client-Build" to build,
+            "X-Client-Info" to """{"device_id":"$deviceId","os_version":"13","gaid":"$gaid","package_name":"com.community.mbox.tv","version_code":50040023,"X-Client-Build":"$build"}""",
+            "X-Client-Status" to "0",
+            "x-forwarded-for" to "unknown",
         )
-        token?.let { h["Authorization"] = "Bearer $it" }
+        tok?.let { h["Authorization"] = "Bearer $it" }
         return h
     }
 
@@ -319,10 +351,10 @@ object MovieBoxTv {
         }
         token = null
         return try {
-            val (u, sp) = url("$BFF/user/visitor-login", emptyMap())
-            val body = "{}"
+            val path = "$BFF/user/visitor-login"
             // ByteArray body: a String body makes OkHttp send "application/json; charset=utf-8", which breaks the signature (407)
-            val res = app.post(u, headers = headers("POST", sp, body), requestBody = body.toByteArray(Charsets.UTF_8).toRequestBody("application/json".toMediaType()))
+            val res = app.post("$BASE$path", headers = headers("POST", path, "{}", null),
+                requestBody = "{}".toByteArray(Charsets.UTF_8).toRequestBody("application/json".toMediaType()))
             val t = MovieBoxApi.mapper.readTree(res.text)["data"]?.get("token")?.asText()
             if (!t.isNullOrBlank()) {
                 token = t
@@ -332,12 +364,11 @@ object MovieBoxTv {
         } catch (_: Exception) { null }
     }
 
-    private suspend fun get(path: String, params: Map<String, String>): JsonNode? {
+    private suspend fun get(path: String): JsonNode? {
         for (attempt in 0..1) {
             login(force = attempt == 1) ?: return null
             try {
-                val (u, sp) = url(path, params)
-                val res = app.get(u, headers = headers("GET", sp, null))
+                val res = app.get("$BASE$path", headers = headers("GET", path, null, token))
                 val root = MovieBoxApi.mapper.readTree(res.text)
                 val code = root["code"]?.asInt() ?: 0
                 if (res.code == 401 || res.code == 441 || code == 401 || code == 441) continue
@@ -347,9 +378,9 @@ object MovieBoxTv {
         return null
     }
 
-    /** resources[] = MP4 (resolution, url); streams[] = DASH (streamType 4) / HLS (streamType 5) with signCookie. */
+    /** resources[] = MP4 (resolution, url); streams[] = DASH / HLS with signCookie. */
     suspend fun playInfo(sid: String, se: Int, ep: Int): JsonNode? =
-        get("$BFF/subject/play-info", mapOf("subjectId" to sid, "se" to "$se", "ep" to "$ep", "vipLevel" to "2"))
+        get("$BFF/subject/play-info/v2?subjectId=$sid&se=$se&ep=$ep")
 }
 
 // ===================== Helpers =====================
@@ -483,4 +514,5 @@ object Cinemeta {
 }
 
 // CDN rejects browser User-Agents (428) and any Referer (429); players must send this UA.
-const val APP_USER_AGENT = "com.community.oneroom/50020120 (Linux; U; Android 13; en_US; 23078RKD5C; Build/TQ2A.230405.003; Cronet/135.0.7012.3)"
+// This exact UA is also what the gateway requires from visitor-login (any other UA -> 440 ServiceNotAvailable).
+const val APP_USER_AGENT = "com.community.oneroom/50020134 (Linux; U; Android 13; en_US; 23078RKD5C; Build/TQ2A.230405.003; Cronet/135.0.7012.3)"
