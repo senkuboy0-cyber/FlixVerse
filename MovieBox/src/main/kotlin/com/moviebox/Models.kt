@@ -24,11 +24,11 @@ import javax.crypto.spec.SecretKeySpec
 // or 23-second notice instead of the real streams (Indian addresses are throttled now).
 object MovieBoxApi {
     val HOST_POOL = listOf(
-        "https://api6.aoneroom.com",
+        "https://api3.aoneroom.com",
+        "https://api4.aoneroom.com",
         "https://api4sg.aoneroom.com",
         "https://api5.aoneroom.com",
-        "https://api4.aoneroom.com",
-        "https://api3.aoneroom.com",
+        "https://api6.aoneroom.com",
         "https://api7.aoneroom.com",
         "https://apig.inmoviebox.com",
     )
@@ -63,7 +63,13 @@ object MovieBoxApi {
     val preferredHost: String
         get() = sharedPref?.getString(HOST_KEY, HOST_POOL[0])?.takeIf { it in HOST_POOL } ?: HOST_POOL[0]
 
-    private fun hostOrder(): List<String> = listOf(preferredHost) + HOST_POOL.filter { it != preferredHost }
+    /** The last host that answered real data goes first (the app's answeringHost/cooldown behaviour). */
+    @Volatile private var answeringHost: String? = null
+
+    private fun hostOrder(): List<String> {
+        val first = listOfNotNull(answeringHost, preferredHost).distinct()
+        return first + HOST_POOL.filter { it !in first }
+    }
 
     // ---------- signing (GatewaySignature of the app) ----------
     private fun md5(input: ByteArray): String =
@@ -151,21 +157,41 @@ object MovieBoxApi {
     }
 
     // ---------- requests (host failover + token refresh + viewer profile) ----------
+    // subject-api/get answers 401 without a visitor token, so details live and die by the token
+    // flow. A rejected/expired token never kills the call: the same host gets one fresh-token
+    // retry, and every refusal (401/441/403/440/5xx/network error) simply moves to the next host.
+    // A 200 with null data from subject-api/get also moves on - one host can have no record
+    // while another still serves it.
     private suspend fun request(path: String, body: String?, auth: Boolean, viewer: String? = null): JsonNode? {
+        val method = if (body == null) "GET" else "POST"
         for (attempt in 0..1) {
             for (host in hostOrder()) {
-                val token = if (auth) tokenFor(host) else null
                 val url = host + path
                 try {
-                    val h = headers(if (body == null) "GET" else "POST", url, body, token, viewer)
-                    val res = if (body == null) app.get(url, headers = h)
+                    val token = if (auth) tokenFor(host) else null
+                    val h = headers(method, url, body, token, viewer)
+                    var res = if (body == null) app.get(url, headers = h)
                     else app.post(url, headers = h, requestBody = body.toRequestBody("application/json".toMediaType()))
-                    if (res.code == 401 || res.code == 441) { clearToken(host); break }
-                    if (res.code >= 500 || res.code == 403 || res.code == 440) continue
+                    if (res.code == 401 || res.code == 441) {
+                        clearToken(host)
+                        val fresh = if (auth) tokenFor(host) else null
+                        if (fresh != null && fresh != token) {
+                            val h2 = headers(method, url, body, fresh, viewer)
+                            res = if (body == null) app.get(url, headers = h2)
+                            else app.post(url, headers = h2, requestBody = body.toRequestBody("application/json".toMediaType()))
+                        }
+                    }
+                    if (res.code == 401 || res.code == 441 || res.code == 403 || res.code == 440 || res.code >= 500) continue
                     val root = mapper.readTree(res.text)
                     val code = root["code"]?.asInt() ?: 0
-                    if (code == 401 || code == 441) { clearToken(host); break }
-                    return root["data"]
+                    if (code == 401 || code == 441) { clearToken(host); continue }
+                    val data = root["data"]
+                    if (data == null || data.isNull) {
+                        if (body == null && path.contains("subject-api/get")) continue
+                        return null
+                    }
+                    answeringHost = host
+                    return data
                 } catch (_: Exception) { continue }
             }
         }
