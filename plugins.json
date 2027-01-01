@@ -239,14 +239,14 @@
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/MovieBox.cs3",
         "status": 1,
-        "version": 27,
+        "version": 28,
         "name": "MovieBox",
         "internalName": "MovieBox",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "MovieBox Movies and Series (multi-audio)",
-        "fileSize": 122822,
+        "fileSize": 121951,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
         "language": "hi",
         "tvTypes": [
@@ -255,7 +255,7 @@
         ],
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/MovieBox/icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-41c79a7e88eb6998152d38f82ef2dfc0ead91823b162888a11edc7c718cb16fa"
+        "fileHash": "sha256-898c5bac9bf00fba4a6031d8d04660dd68ed8ff356b4538edff204c005adef72"
     },
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/MovieDokan.cs3",
