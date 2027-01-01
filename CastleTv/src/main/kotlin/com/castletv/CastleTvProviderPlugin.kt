@@ -12,6 +12,7 @@ class CastleTvProviderPlugin : Plugin() {
         CastleTvProvider.context = context
         val sharedPref = context.getSharedPreferences("CastleTv", Context.MODE_PRIVATE)
         CastleSections.sharedPref = sharedPref
+        CastleRegister.init(context)
         registerMainAPI(CastleTvProvider())
         openSettings = { ctx ->
             val activity = ctx as? AppCompatActivity

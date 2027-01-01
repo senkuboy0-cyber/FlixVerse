@@ -327,8 +327,13 @@ class CastleTvProvider : MainAPI() {
         languageId: Int?,
         securityKey: String,
     ): VideoData? {
+        // v2.0.7 (Dec 2026): the server only answers with a URL when the request carries
+        // the headers of a registered device, otherwise it returns inBlacklist=true.
+        val guid = CastleRegister.guid(mainUrl, securityKey) { encrypted, key -> decryptData(encrypted, key) }
+            ?: return null
         val text = app.post(
-            url = "$mainUrl/film-api/v2.0.1/movie/getVideo2?clientType=1&packageName=com.external.castle&channel=IndiaA&lang=en-US",
+            url = "$mainUrl/film-api/v2.0.7/movie/getVideo2?clientType=1&packageName=com.external.castle&channel=IndiaA&lang=en-US",
+            headers = CastleRegister.headers(guid),
             requestBody = mapper.writeValueAsString(CastleVideoRequest.body(movieId, episodeId, resolution, languageId))
                 .toRequestBody("application/json; charset=utf-8".toMediaType()),
         ).text
