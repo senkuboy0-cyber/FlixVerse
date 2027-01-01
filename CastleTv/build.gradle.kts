@@ -1,14 +1,17 @@
 import com.lagradost.cloudstream3.gradle.tasks.CompileDexTask
 
 // use an integer for version numbers
-version = 53
+version = 54
 
-// The CloudStream gradle plugin's compileDex task dexes ONLY the Kotlin compiler output
-// (src/main/java is ignored and jar dependencies never reach classes.dex), so the
-// vendored Brotli decoder under src/main/brotli is compiled here with javac and its
-// classes are appended to the compileDex input. compileOnly keeps the maven jar on the
-// Kotlin compile classpath only; the classes that ship inside the plugin come from
-// compileBrotli. See src/main/brotli/org/brotli/dec/LICENSE (MIT).
+// The CloudStream gradle plugin packs a module into ONE classes.dex assembled from
+// this module's own sources only: src/main/java and every jar/AAR dependency are
+// ignored by its compileDex task, so a normal runtime dependency is simply missing
+// when the app loads the plugin. Only two things work:
+//   * compileOnly - classes the CloudStream host app already ships; they resolve
+//     from the host classloader at runtime (appcompat below, the brotli API below).
+//   * vendored sources - compiled into the dex by this build, like the Brotli
+//     decoder under src/main/brotli wired in by the compileBrotli task below.
+// See src/main/brotli/org/brotli/dec/LICENSE (MIT).
 
 val brotliClassesDir = layout.buildDirectory.dir("brotli-classes")
 val compileBrotli = tasks.register<JavaCompile>("compileBrotli") {
@@ -17,9 +20,9 @@ val compileBrotli = tasks.register<JavaCompile>("compileBrotli") {
     source(fileTree("src/main/brotli"))
     classpath = files()
     destinationDirectory.set(brotliClassesDir)
-    sourceCompatibility = "11"
-    targetCompatibility = "11"
-    javaCompiler.set(javaToolchains.compilerFor { languageVersion.set(JavaLanguageVersion.of(17)) })
+    // release instead of a pinned toolchain: any JDK >= 11 compiles the same
+    // classfile, so no JDK 17 download is ever needed for this task
+    options.release.set(11)
 }
 
 // Append the Brotli classes to whatever the compileDex task dexes
@@ -43,11 +46,12 @@ android {
 }
 
 dependencies {
-    val implementation by configurations
-    implementation("androidx.appcompat:appcompat:1.7.1")
-    implementation("com.google.android.material:material:1.14.0")
-    // Compile-time only: the decoder classes that ship inside the plugin are built
-    // from src/main/brotli by the compileBrotli task above
+    val compileOnly by configurations
+    // Provided by the CloudStream host app at runtime; needed on the compile
+    // classpath for the settings dialog.
+    compileOnly("androidx.appcompat:appcompat:1.7.1")
+    // The brotli classes that ship inside the plugin come from src/main/brotli;
+    // this only puts the decoder API on the compile classpath.
     compileOnly("org.brotli:dec:0.1.2")
 }
 

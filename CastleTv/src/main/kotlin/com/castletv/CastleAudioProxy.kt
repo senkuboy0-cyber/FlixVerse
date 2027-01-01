@@ -25,6 +25,11 @@ import java.util.concurrent.Executors
  * only one chosen audio PID (other audio packets are dropped), so every language gets
  * its own playable link in the internal player. No external app is needed.
  *
+ * For a title with several audio languages it also serves a master playlist
+ * (masterUrl): the video variant and every language are separate renditions of one
+ * m3u8, so the player's own audio picker switches languages. The variant keeps the
+ * video packets, each rendition one language's audio packets.
+ *
  * The proxy also transparently decodes Brotli: the CDN sometimes forces
  * "Content-Encoding: br" on cached playlists and ignores Accept-Encoding, and OkHttp
  * only decodes gzip itself. Decoding here keeps probe() and rewritePlaylist() readable.
@@ -57,6 +62,13 @@ object CastleAudioProxy {
     /** Local playlist URL that plays [playlistUrl] with only [audioPid] as its audio. */
     fun playlistUrl(playlistUrl: String, audioPid: Int): String =
         "http://127.0.0.1:${port()}/p/$audioPid/${encode(playlistUrl)}/index.m3u8"
+
+    /**
+     * Local master playlist URL for [playlistUrl] at [quality] (480/720/1080): one m3u8
+     * that lists every audio language as an audio track next to the video variant.
+     */
+    fun masterUrl(playlistUrl: String, quality: Int): String =
+        "http://127.0.0.1:${port()}/m/$quality/${encode(playlistUrl)}/master.m3u8"
 
     /**
      * Audio streams listed in the PMT of the first segment of [playlistUrl],
@@ -130,13 +142,39 @@ object CastleAudioProxy {
                 socket.sendBufferSize = IO_BUFFER_SIZE
                 val path = readRequestPath(socket.getInputStream()) ?: return
                 val out = socket.getOutputStream()
-                // /p/{pid}/{url}/index.m3u8  or  /s/{pid}/{url}/seg.ts
+                // /p/{pid}/{url}/index.m3u8  /s/{pid}/{url}/seg.ts  /a/{pid}/{url}/index.m3u8
+                // /v/{url}/index.m3u8  /m/{quality}/{url}/master.m3u8
                 val parts = path.trimStart('/').split('/')
                 if (parts.size < 3) return respond(out, 404, "text/plain", "Not found".toByteArray())
-                val pid = parts[1].toIntOrNull() ?: return respond(out, 400, "text/plain", "Bad pid".toByteArray())
-                val target = decode(parts[2])
-                when (parts[0]) {
+                val kind = parts[0]
+                // pid is the audio pid on p/a/s, the quality on m, unused on v
+                val pid: Int
+                val target: String
+                when (kind) {
+                    "v" -> {
+                        pid = 0
+                        target = decode(parts[1])
+                    }
+                    "p", "a", "s" -> {
+                        pid = parts[1].toIntOrNull() ?: return respond(out, 400, "text/plain", "Bad pid".toByteArray())
+                        target = decode(parts[2])
+                    }
+                    "m" -> {
+                        pid = parts[1].toIntOrNull() ?: return respond(out, 400, "text/plain", "Bad quality".toByteArray())
+                        target = decode(parts[2])
+                    }
+                    else -> return respond(out, 404, "text/plain", "Not found".toByteArray())
+                }
+                when (kind) {
+                    // One language: video and that audio muxed into the same segments
                     "p" -> respond(out, 200, "application/vnd.apple.mpegurl", rewritePlaylist(target, pid))
+                    // Audio-only rendition of one language, for the master playlist
+                    "a" -> respond(out, 200, "application/vnd.apple.mpegurl", rewritePlaylist(target, -pid))
+                    // Video-only variant, for the master playlist
+                    "v" -> respond(out, 200, "application/vnd.apple.mpegurl", rewritePlaylist(target, 0))
+                    // Master playlist: every language as an audio track (pid holds the quality)
+                    "m" -> respond(out, 200, "application/vnd.apple.mpegurl", masterPlaylist(pid, target))
+                    // pid > 0 muxed, pid == 0 video only, pid < 0 audio only
                     "s" -> streamSegment(target, pid, out)
                     else -> respond(out, 404, "text/plain", "Not found".toByteArray())
                 }
@@ -221,7 +259,11 @@ object CastleAudioProxy {
         }
     }
 
-    /** Streams and filters a TS segment on-the-fly with minimal memory allocation and low latency. */
+    /**
+     * Streams and filters a TS segment on-the-fly with minimal memory allocation and low latency.
+     * keepPid > 0: video plus that audio (muxed); keepPid == 0: video only;
+     * keepPid < 0: only the -keepPid audio stream. A pid the PMT does not list disables filtering.
+     */
     private fun streamSegment(url: String, keepPid: Int, rawOut: OutputStream) {
         val request = Request.Builder().url(url).apply {
             upstreamHeaders.forEach { (k, v) -> header(k, v) }
@@ -244,6 +286,8 @@ object CastleAudioProxy {
             val lookahead = ByteArrayOutputStream(8 * PACKET)
             var pmtPid: Int? = null
             var audio: List<AudioStream> = emptyList()
+            var videoPid: Int? = null
+            var allPids: Set<Int> = emptySet()
             var packetsRead = 0
 
             // Buffer only until the first PMT packet is encountered (typically 2 packets = 376 bytes)
@@ -259,9 +303,11 @@ object CastleAudioProxy {
                     if (pmtPid == null && pid == 0) {
                         pmtPid = findPmtPid(packet)
                     } else if (pmtPid != null && pid == pmtPid) {
-                        val parsed = parsePmtAudioStreams(packet, 0)
-                        if (parsed.isNotEmpty()) {
-                            audio = parsed
+                        val streams = parsePmtStreams(packet, 0)
+                        if (streams.isNotEmpty()) {
+                            audio = streams.audio()
+                            videoPid = streams.firstOrNull { it.type in VIDEO_TYPES }?.pid
+                            allPids = streams.map { it.pid }.toSet()
                             break
                         }
                     }
@@ -270,14 +316,23 @@ object CastleAudioProxy {
 
             val initialBytes = lookahead.toByteArray()
             if (pmtPid == null) pmtPid = findPmtPid(initialBytes)
-            if (audio.isEmpty() && pmtPid != null) audio = audioStreams(initialBytes)
-
-            val shouldFilter = pmtPid != null && audio.any { it.pid == keepPid }
-            val drop = if (shouldFilter) {
-                audio.asSequence().map { it.pid }.filter { it != keepPid }.toSet()
-            } else {
-                emptySet()
+            if (audio.isEmpty() && pmtPid != null) {
+                val streams = streamsOf(initialBytes)
+                audio = streams.audio()
+                videoPid = streams.firstOrNull { it.type in VIDEO_TYPES }?.pid
+                allPids = streams.map { it.pid }.toSet()
             }
+
+            // Muxed keeps the video and drops the other audio streams (unchanged behaviour);
+            // the master playlist's video-only and audio-only modes drop everything else.
+            val drop: Set<Int> = when {
+                keepPid > 0 && audio.any { it.pid == keepPid } ->
+                    audio.asSequence().map { it.pid }.filter { it != keepPid }.toSet()
+                keepPid == 0 && videoPid != null -> allPids - videoPid
+                keepPid < 0 && audio.any { it.pid == -keepPid } -> allPids - setOf(-keepPid)
+                else -> emptySet()
+            }
+            val shouldFilter = pmtPid != null && drop.isNotEmpty()
             val resolvedPmtPid = pmtPid ?: -1
 
             // Flush initial buffered packets
@@ -411,6 +466,57 @@ object CastleAudioProxy {
         return null
     }
 
+    /** One elementary stream declared in a PMT. */
+    data class PmtStream(val pid: Int, val type: Int, val language: String?)
+
+    private val VIDEO_TYPES = setOf(0x01, 0x02, 0x10, 0x1B, 0x24, 0x42)
+
+    private fun List<PmtStream>.audio(): List<AudioStream> =
+        filter { it.type in AUDIO_TYPES }.map { AudioStream(it.pid, it.language) }
+
+    /** Every elementary stream of the PMT packet at [i], with its language descriptor when present. */
+    private fun parsePmtStreams(b: ByteArray, i: Int): List<PmtStream> {
+        val s = sectionStart(b, i)
+        if (s < 0) return emptyList()
+        val out = mutableListOf<PmtStream>()
+        val len = ((u(b, s + 1) and 0x0F) shl 8) or u(b, s + 2)
+        val pil = ((u(b, s + 10) and 0x0F) shl 8) or u(b, s + 11)
+        val end = minOf(s + 3 + len - 4, i + PACKET)
+        var j = s + 12 + pil
+        while (j + 5 <= end) {
+            val type = u(b, j)
+            val pid = ((u(b, j + 1) and 0x1F) shl 8) or u(b, j + 2)
+            val esLen = ((u(b, j + 3) and 0x0F) shl 8) or u(b, j + 4)
+            var lang: String? = null
+            var k = j + 5
+            while (k + 2 <= j + 5 + esLen && k + 2 <= end) {
+                val tag = u(b, k)
+                val dl = u(b, k + 1)
+                if (tag == 0x0A && dl >= 3 && k + 5 <= end) {
+                    lang = String(b, k + 2, 3, Charsets.US_ASCII)
+                }
+                k += 2 + dl
+            }
+            out.add(PmtStream(pid, type, lang))
+            j += 5 + esLen
+        }
+        return out
+    }
+
+    /** Every PMT stream found in the buffered packets of [b] (after the lookahead window). */
+    private fun streamsOf(b: ByteArray): List<PmtStream> {
+        val pmt = findPmtPid(b) ?: return emptyList()
+        var i = 0
+        while (i + PACKET <= b.size) {
+            if (u(b, i) == 0x47 && pidOf(b, i) == pmt) {
+                val out = parsePmtStreams(b, i)
+                if (out.isNotEmpty()) return out
+            }
+            i += PACKET
+        }
+        return emptyList()
+    }
+
     private fun parsePmtAudioStreams(b: ByteArray, i: Int): List<AudioStream> {
         val s = sectionStart(b, i)
         if (s < 0) return emptyList()
@@ -509,6 +615,58 @@ object CastleAudioProxy {
         }
         return crc
     }
+
+    // ===================== Master playlist =====================
+
+    /**
+     * Master playlist for [playlistUrl]: one video variant plus one audio rendition per
+     * language, all served by this proxy from the same segments. When the languages
+     * cannot be read the upstream playlist is passed through unchanged.
+     */
+    private fun masterPlaylist(quality: Int, playlistUrl: String): ByteArray {
+        val port = port()
+        val audio = try {
+            probe(playlistUrl)
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        if (audio.isEmpty()) return fetch(playlistUrl)
+        val sb = StringBuilder("#EXTM3U\n#EXT-X-VERSION:3\n")
+        audio.forEachIndexed { index, stream ->
+            val name = languageName(stream.language, index)
+            sb.append("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"$name\"")
+            stream.language?.lowercase()?.let { code ->
+                sb.append(",LANGUAGE=\"${LANGUAGE_ISO[code] ?: code}\"")
+            }
+            sb.append(if (index == 0) ",DEFAULT=YES,AUTOSELECT=YES" else ",AUTOSELECT=YES")
+            sb.append(",URI=\"http://127.0.0.1:$port/a/${stream.pid}/${encode(playlistUrl)}/index.m3u8\"\n")
+        }
+        sb.append("#EXT-X-STREAM-INF:BANDWIDTH=${bandwidthOf(quality)},RESOLUTION=${resolutionOf(quality)},AUDIO=\"audio\"\n")
+        sb.append("http://127.0.0.1:$port/v/${encode(playlistUrl)}/index.m3u8\n")
+        return sb.toString().toByteArray(Charsets.UTF_8)
+    }
+
+    private fun resolutionOf(quality: Int): String = when (quality) {
+        1080 -> "1920x1080"
+        720 -> "1280x720"
+        else -> "854x480"
+    }
+
+    private fun bandwidthOf(quality: Int): Int = when (quality) {
+        1080 -> 4_128_000
+        720 -> 2_528_000
+        else -> 1_328_000
+    }
+
+    /** ISO 639-2 (the PMT language descriptor) to ISO 639-1, for the m3u8 LANGUAGE attribute. */
+    private val LANGUAGE_ISO = mapOf(
+        "hin" to "hi", "tam" to "ta", "tel" to "te", "kan" to "kn", "mal" to "ml",
+        "ben" to "bn", "mar" to "mr", "pan" to "pa", "guj" to "gu", "ori" to "or",
+        "urd" to "ur", "eng" to "en", "kor" to "ko", "jpn" to "ja", "chi" to "zh",
+        "zho" to "zh", "spa" to "es", "fre" to "fr", "fra" to "fr", "ger" to "de",
+        "deu" to "de", "rus" to "ru", "por" to "pt", "tur" to "tr", "ara" to "ar",
+        "tha" to "th", "ind" to "id", "ita" to "it",
+    )
 
     // ===================== Language names =====================
 

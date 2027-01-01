@@ -1,21 +1,19 @@
 package com.castletv
 
-import com.fasterxml.jackson.annotation.JsonProperty
-import com.fasterxml.jackson.databind.DeserializationFeature
 import com.fasterxml.jackson.databind.ObjectMapper
-import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
-import com.fasterxml.jackson.module.kotlin.readValue
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.base64DecodeArray
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.nio.charset.StandardCharsets
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
+
+/** The one place that knows where the Castle API lives; the provider reads its mainUrl from here. */
+object CastleTvApi {
+    const val MAIN_URL = "https://api.hlowb.com"
+}
 
 // ===================== Castle API responses =====================
 data class CastleApiResponse(
@@ -246,158 +244,6 @@ data class SubtitleData(
     val isAI: Int? = null
 )
 
-// ===================== TMDB =====================
-
-data class TmdbSearchResponse(val results: List<TmdbSearchItem>? = null)
-
-data class TmdbSearchItem(
-    val id: Int? = null,
-    val title: String? = null,
-    val name: String? = null,
-    @JsonProperty("original_title") val originalTitle: String? = null,
-    @JsonProperty("original_name") val originalName: String? = null,
-    @JsonProperty("release_date") val releaseDate: String? = null,
-    @JsonProperty("first_air_date") val firstAirDate: String? = null,
-)
-
-data class TmdbImagesResponse(
-    val logos: List<TmdbImageItem>? = null,
-    val backdrops: List<TmdbImageItem>? = null,
-)
-
-data class TmdbImageItem(
-    @JsonProperty("file_path") val filePath: String? = null,
-    @JsonProperty("iso_639_1") val iso6391: String? = null,
-)
-
-data class TmdbShowResponse(
-    val seasons: List<TmdbSeasonBase>? = null
-)
-
-data class TmdbSeasonBase(
-    @JsonProperty("season_number") val seasonNumber: Int? = null
-)
-
-data class TmdbSeasonResponse(
-    val episodes: List<TmdbEpisode>? = null
-)
-
-data class TmdbEpisode(
-    @JsonProperty("season_number") val seasonNumber: Int? = null,
-    @JsonProperty("episode_number") val episodeNumber: Int? = null,
-    val name: String? = null,
-    val overview: String? = null,
-    @JsonProperty("still_path") val stillPath: String? = null
-)
-
-data class TmdbArtwork(
-    val backdrop: String?,
-    val logo: String?,
-    val tmdbId: Int?
-)
-
-/**
- * Backdrop and title logo from TMDB.
- * Castle titles are already clean, so the title is searched as it is (name + year first, then name only):
- * series in TMDB tv, movies in TMDB movie.
- * Only a result whose name is exactly the Castle title (case ignored) is accepted.
- * Among those, the release year must match (exact, then one year either side);
- * if no year fits but there is just one exact-name result, that one is used.
- * No exact-name result means nothing is taken from TMDB.
- */
-object CastleTmdb {
-    private const val API = "https://api.themoviedb.org/3"
-    private const val KEY = "1865f43a0549ca50d341dd9ab8b29f49"
-    private const val IMG = "https://image.tmdb.org/t/p/original"
-
-    private val mapper = jacksonObjectMapper().apply {
-        configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
-    }
-
-    private fun norm(s: String?) = s?.trim()?.replace(Regex("""\s+"""), " ")?.lowercase()
-
-    private fun TmdbSearchItem.year(): Int? =
-        (releaseDate ?: firstAirDate)?.take(4)?.toIntOrNull()
-
-    private fun TmdbSearchItem.sameName(title: String): Boolean {
-        val t = norm(title)
-        return listOf(this.title, name, originalTitle, originalName).any { norm(it) == t }
-    }
-
-    /** Title for TMDB search only: (...) and [...] parts removed. The app keeps showing the original title. */
-    private fun searchTitle(title: String): String =
-        title.replace(Regex("""\([^)]*\)|\[[^\]]*\]"""), " ").replace(Regex("""\s+"""), " ").trim()
-            .ifEmpty { title }
-
-    suspend fun artwork(originalTitle: String, year: Int?, isMovie: Boolean): TmdbArtwork {
-        val kind = if (isMovie) "movie" else "tv"
-        val title = searchTitle(originalTitle)
-        return try {
-            val query = java.net.URLEncoder.encode(title, "UTF-8")
-            // Exact-name results of one search; name is always matched, with or without the year
-            suspend fun exactResults(extra: String) = mapper.readValue<TmdbSearchResponse>(
-                app.get("$API/search/$kind?api_key=$KEY&query=$query$extra").text
-            ).results.orEmpty().filter { it.id != null && it.sameName(title) }
-            // Name + year first, then name only
-            val yearParam = if (isMovie) "primary_release_year" else "first_air_date_year"
-            val exact = (year?.let { exactResults("&$yearParam=$it") }.orEmpty())
-                .ifEmpty { exactResults("") }
-            if (exact.isEmpty()) return TmdbArtwork(null, null, null)
-
-            val match = year?.let { y ->
-                exact.firstOrNull { it.year() == y }
-                    ?: exact.firstOrNull { it.year()?.let { r -> kotlin.math.abs(r - y) <= 1 } == true }
-            } ?: exact.singleOrNull() ?: return TmdbArtwork(null, null, null)
-
-            val images = mapper.readValue<TmdbImagesResponse>(
-                app.get("$API/$kind/${match.id}/images?api_key=$KEY").text
-            )
-            fun TmdbImageItem.isSvg() = filePath?.endsWith(".svg", ignoreCase = true) == true
-            // All languages fetched; the first image of the first listed language wins, else the first image (never svg)
-            fun pick(list: List<TmdbImageItem>?, order: List<String?>): String? {
-                val items = list?.filter { !it.filePath.isNullOrBlank() && !it.isSvg() }.orEmpty()
-                return (order.firstNotNullOfOrNull { l -> items.firstOrNull { it.iso6391 == l } } ?: items.firstOrNull())
-                    ?.filePath?.let { "$IMG$it" }
-            }
-            // Backdrop: no language, en, hi, bn. Logo: en, no language, hi, bn.
-            val backdrop = pick(images.backdrops, listOf(null, "en", "hi", "bn"))
-            val logo = pick(images.logos, listOf("en", null, "hi", "bn"))
-            
-            TmdbArtwork(backdrop, logo, match.id)
-        } catch (e: Exception) {
-            TmdbArtwork(null, null, null)
-        }
-    }
-
-    /** Fetches all TMDB episodes for a TV show, ignores Season 0 (Specials), and flattens them into a sorted list. */
-    suspend fun getAllEpisodes(tmdbId: Int): List<TmdbEpisode> {
-        return try {
-            val showRes = app.get("$API/tv/$tmdbId?api_key=$KEY").text
-            val show = mapper.readValue<TmdbShowResponse>(showRes)
-            
-            val validSeasons = show.seasons.orEmpty().mapNotNull { it.seasonNumber }.filter { it > 0 }
-            
-            val allEps = mutableListOf<TmdbEpisode>()
-            coroutineScope {
-                validSeasons.map { sNum ->
-                    async {
-                        try {
-                            val sRes = app.get("$API/tv/$tmdbId/season/$sNum?api_key=$KEY").text
-                            mapper.readValue<TmdbSeasonResponse>(sRes).episodes.orEmpty()
-                        } catch (e: Exception) {
-                            emptyList()
-                        }
-                    }
-                }.awaitAll().forEach { allEps.addAll(it) }
-            }
-            
-            allEps.sortedWith(compareBy({ it.seasonNumber }, { it.episodeNumber }))
-        } catch (e: Exception) {
-            emptyList()
-        }
-    }
-}
-
 // ===================== Crypto =====================
 
 /**
@@ -429,24 +275,23 @@ object CastleCrypto {
 // ===================== Device registration =====================
 
 /**
- * Castle 2.1.4+ (Dec 2026) registers the device at startup: an AES-wrapped device
- * report goes to share-init/v1.8.7/init/ainit and the server answers with a guid.
- * film-api/v2.0.7/movie/getVideo2 requires that guid in its headers; without a
- * registered guid the server replies inBlacklist=true and never returns a URL
- * (this is what broke playback in this extension).
+ * Castle only serves playback to a registered device: a device report is POSTed to
+ * share-init/v1.8.7/init/ainit and the server replies with a guid. That guid, sent
+ * in the headers of every film-api call, is what turns inBlacklist=false into a real
+ * video url. The guid and the deviceId are generated once and kept in the plugin's
+ * own SharedPreferences.
  *
- * The report is AES/CBC/PKCS5 encrypted with the constant returned by
- * DqNativeSignUtil.signParamKeyFromJNI() inside libbasedqso.so, used as key AND IV,
- * then base64 (newlines removed).
+ * The report is AES/CBC/PKCS5 encrypted with a fixed key that serves as key AND IV,
+ * then base64 without line breaks, wrapped as {"val": "..."}.
  */
 object CastleRegister {
     private const val PREFS = "CastleTvDevice"
-    private const val PARAM_KEY = "hecQmcWkufMbEsBf" // libbasedqso.so signParamKeyFromJNI()
+    private const val PARAM_KEY = "hecQmcWkufMbEsBf" // fixed AES key of the report payload
 
     @Volatile
     private var prefs: android.content.SharedPreferences? = null
 
-    /** Persistent per-install identity: the deviceId header and the install-time values. */
+    /** Persistent per-install identity: the deviceId header. */
     private var deviceId: String? = null
 
     fun init(context: android.content.Context) {
@@ -476,7 +321,7 @@ object CastleRegister {
         return assigned
     }
 
-    /** Headers the app's RequestSignInterceptor adds to every film-api POST. */
+    /** Headers every film-api POST must carry; playback calls are rejected without them. */
     fun headers(guid: String): Map<String, String> = mapOf(
         "version" to "2.1.5",
         "versionCode" to "166",
@@ -489,9 +334,8 @@ object CastleRegister {
     )
 
     /**
-     * RegionCheckPhoneDataFeatureBody (vl.d2 in the app), AES-wrapped as "val".
-     * Device identity comes from the real device where possible; the rest is the
-     * same shape the app sends.
+     * The device report the server expects in the ainit registration call.
+     * Identity fields come from this device where possible.
      */
     private fun report(guid: String): Map<String, Any> = linkedMapOf(
         "apkChannel" to "IndiaA",
@@ -572,8 +416,8 @@ data class HlsParts(
 )
 
 object CastleHls {
-    // 2.1.5 serves previews as index_preview2_392.m3u8; older titles used index_preview_392.m3u8.
-    // The full playlist is always index_392.m3u8, one number per audio language.
+    // Previews are named index_preview2_N.m3u8 (index_preview_N.m3u8 on older titles);
+    // the full playlist is always index_N.m3u8, one number per audio language.
     private val hlsRegex = Regex(
         """https://img\d*\.([^/]+)/(hls_mps|hls)/([a-f0-9]+)/[^/]+/index(?:_preview2?)?_(\d+)\.m3u8"""
     )
