@@ -7,13 +7,41 @@ import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.base64DecodeArray
 import com.lagradost.cloudstream3.base64Encode
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
+
+// ===================== Gateway HTTP =====================
+// The MovieBox gateway is an edge that is picky about the exact request it serves. CloudStream's
+// shared `app` client merges its own default user-agent, cookie jar, cache and DNS choices into
+// every call, so the extension talks to the gateway with its own bare OkHttp client - exactly
+// what the app's own gateway does. (Media/CDN URLs stay untouched; this is for API calls only.)
+internal object MbHttp {
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .build()
+
+    /** Blocking OkHttp call on the IO dispatcher; returns (httpCode, body). */
+    suspend fun call(url: String, method: String, headers: Map<String, String>, body: String?): Pair<Int, String> =
+        withContext(Dispatchers.IO) {
+            val b = Request.Builder().url(url)
+            headers.forEach { (k, v) -> b.header(k, v) }
+            if (body != null) b.post(body.toRequestBody("application/json".toMediaType())) else b.get()
+            client.newCall(b.build()).execute().use { res ->
+                res.code to (res.body?.string() ?: "")
+            }
+        }
+}
 
 // ===================== API client =====================
 // Mirrors the MovieBox 4.0.04.1127.03 app gateway: visitor-login bearer token, HmacMD5 "|2|"
@@ -140,13 +168,14 @@ object MovieBoxApi {
         }
         val path = "$BFF/user-api/visitor-login"
         return try {
-            val res = app.post("$host$path", headers = headers("POST", "$host$path", "{}", null, null),
-                requestBody = "{}".toRequestBody("application/json".toMediaType()))
-            val token = runCatching { mapper.readTree(res.text)["data"]?.get("token")?.asText() }.getOrNull()
-            if (isValid(token)) {
-                tokens[host] = token!!
-                if (host == preferredHost) sharedPref?.edit()?.putString(TOKEN_KEY, token)?.apply()
-                token
+            val (code, text) = MbHttp.call("$host$path", "POST", headers("POST", "$host$path", "{}", null, null), "{}")
+            if (code == 200) {
+                val token = runCatching { mapper.readTree(text)["data"]?.get("token")?.asText() }.getOrNull()
+                if (token != null && isValid(token)) {
+                    tokens[host] = token
+                    if (host == preferredHost) sharedPref?.edit()?.putString(TOKEN_KEY, token)?.apply()
+                    token
+                } else null
             } else null
         } catch (_: Exception) { null }
     }
@@ -169,22 +198,19 @@ object MovieBoxApi {
                 val url = host + path
                 try {
                     val token = if (auth) tokenFor(host) else null
-                    val h = headers(method, url, body, token, viewer)
-                    var res = if (body == null) app.get(url, headers = h)
-                    else app.post(url, headers = h, requestBody = body.toRequestBody("application/json".toMediaType()))
-                    if (res.code == 401 || res.code == 441) {
+                    var answer = MbHttp.call(url, method, headers(method, url, body, token, viewer), body)
+                    if (answer.first == 401 || answer.first == 441) {
                         clearToken(host)
                         val fresh = if (auth) tokenFor(host) else null
                         if (fresh != null && fresh != token) {
-                            val h2 = headers(method, url, body, fresh, viewer)
-                            res = if (body == null) app.get(url, headers = h2)
-                            else app.post(url, headers = h2, requestBody = body.toRequestBody("application/json".toMediaType()))
+                            answer = MbHttp.call(url, method, headers(method, url, body, fresh, viewer), body)
                         }
                     }
-                    if (res.code == 401 || res.code == 441 || res.code == 403 || res.code == 440 || res.code >= 500) continue
-                    val root = mapper.readTree(res.text)
-                    val code = root["code"]?.asInt() ?: 0
-                    if (code == 401 || code == 441) { clearToken(host); continue }
+                    val (code, text) = answer
+                    if (code == 401 || code == 441 || code == 403 || code == 429 || code == 440 || code >= 500) continue
+                    val root = mapper.readTree(text)
+                    val rc = root["code"]?.asInt() ?: 0
+                    if (rc == 401 || rc == 441) { clearToken(host); continue }
                     val data = root["data"]
                     if (data == null || data.isNull) {
                         if (body == null && path.contains("subject-api/get")) continue
@@ -378,13 +404,13 @@ object MovieBoxTv {
         token = null
         return try {
             val path = "$BFF/user/visitor-login"
-            // ByteArray body: a String body makes OkHttp send "application/json; charset=utf-8", which breaks the signature (407)
-            val res = app.post("$BASE$path", headers = headers("POST", path, "{}", null),
-                requestBody = "{}".toByteArray(Charsets.UTF_8).toRequestBody("application/json".toMediaType()))
-            val t = MovieBoxApi.mapper.readTree(res.text)["data"]?.get("token")?.asText()
-            if (!t.isNullOrBlank()) {
-                token = t
-                MovieBoxApi.sharedPref?.edit()?.putString(TOKEN_KEY, t)?.apply()
+            val (code, text) = MbHttp.call("$BASE$path", "POST", headers("POST", path, "{}", null), "{}")
+            if (code == 200) {
+                val t = MovieBoxApi.mapper.readTree(text)["data"]?.get("token")?.asText()
+                if (!t.isNullOrBlank() && isValid(t)) {
+                    token = t
+                    MovieBoxApi.sharedPref?.edit()?.putString(TOKEN_KEY, t)?.apply()
+                }
             }
             token
         } catch (_: Exception) { null }
@@ -394,10 +420,10 @@ object MovieBoxTv {
         for (attempt in 0..1) {
             login(force = attempt == 1) ?: return null
             try {
-                val res = app.get("$BASE$path", headers = headers("GET", path, null, token))
-                val root = MovieBoxApi.mapper.readTree(res.text)
-                val code = root["code"]?.asInt() ?: 0
-                if (res.code == 401 || res.code == 441 || code == 401 || code == 441) continue
+                val (code, text) = MbHttp.call("$BASE$path", "GET", headers("GET", path, null, token), null)
+                val root = MovieBoxApi.mapper.readTree(text)
+                val rc = root["code"]?.asInt() ?: 0
+                if (code == 401 || code == 441 || rc == 401 || rc == 441) continue
                 return root["data"]
             } catch (_: Exception) { return null }
         }
