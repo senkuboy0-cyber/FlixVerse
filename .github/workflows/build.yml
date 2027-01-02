@@ -52,7 +52,6 @@ jobs:
           ./gradlew MoviesHunt:make
           ./gradlew AniVortex:make
           ./gradlew VegaMovieZ:make
-          ./gradlew DramaNest:make
           ./gradlew makePluginsJson
           mkdir -p build
           cp Mlsbd/build/*.cs3 build/
@@ -76,7 +75,6 @@ jobs:
           cp MoviesHunt/build/*.cs3 build/
           cp AniVortex/build/*.cs3 build/
           cp VegaMovieZ/build/*.cs3 build/
-          cp DramaNest/build/*.cs3 build/
           echo '{
             "name": "FlixVerse",
             "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/assets/icons/transparency.png",
