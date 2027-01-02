@@ -198,9 +198,8 @@ class MovieBoxProvider : MainAPI() {
         }
 
         val gotLinks = Collections.synchronizedSet(mutableSetOf<String>()) // subjectIds the app/TV API gave links for
-        val session = MovieBoxApi.LinkSession()
 
-        // ---------- Method 1: app API (v2) ----------
+        // ---------- Method 1: app API ----------
         suspend fun appLinks(sid: String, language: String) {
             /** MP4 keeps the plain name; DASH/HLS get a format suffix so they are visible as such. */
             fun linkLabel(type: ExtractorLinkType?) = when (type) {
@@ -221,13 +220,10 @@ class MovieBoxProvider : MainAPI() {
                     if (quality != null && quality > 0) this.quality = quality
                 })
             }
+            val resourceIds = Collections.synchronizedList(mutableListOf<String>())
 
-            // 1) play-info/v2 streams (DASH/HLS with a signed cookie): the viewer profile that
-            //    returns a full-length stream is kept for every later call of this session.
-            val play = session.find(
-                { viewer -> MovieBoxApi.playInfoV2(sid, season, episode, viewer) },
-                { d -> d?.get("streams")?.any { !isPlaceholder(it["url"]?.asText(), it["duration"]?.asInt()) } == true },
-            )
+            // 1) play-info streams (MP4 / HLS / DASH with signed cookie)
+            val play = MovieBoxApi.playInfo(sid, season, episode)
             play?.get("streams")?.forEach { s ->
                 val url = s["url"]?.asText()
                 if (isPlaceholder(url, s["duration"]?.asInt())) return@forEach
@@ -236,42 +232,36 @@ class MovieBoxProvider : MainAPI() {
                 s["id"]?.asText()?.let { sendSubs(MovieBoxApi.streamCaptions(sid, it)?.get("extCaptions")) }
             }
 
-            // 2) Direct MP4 rows: resource/v2 answers the files of this episode at every height
-            //    (base call + one per collectionResolutions), placeholders resolved by resource-position/v2.
-            val rows = Collections.synchronizedList(mutableListOf<JsonNode>())
-            val base = session.find(
-                { viewer -> MovieBoxApi.resourceV2(sid, season, episode, 0, viewer) },
-                { d -> (d?.get("list") ?: emptyList<JsonNode>()).any { (it["resourceLink"]?.asText() ?: "").let { l -> l.isNotBlank() && !isPlaceholder(l) } } },
-            )
-            base?.let { d ->
-                (d["list"] ?: emptyList<JsonNode>()).forEach { rows.add(it) }
-            }
-            val heights = base?.get("collectionResolutions")?.mapNotNull { it["resolution"]?.asInt() } ?: emptyList()
-            (heights + base?.get("list")?.mapNotNull { it["resolution"]?.asInt() }.orEmpty())
-                .filter { it > 0 }.distinct().amap { h ->
-                    val res = session.find(
-                        { viewer -> MovieBoxApi.resourceV2(sid, season, episode, h, viewer) },
-                        { d -> (d?.get("list") ?: emptyList<JsonNode>()).any { (it["resourceLink"]?.asText() ?: "").let { l -> l.isNotBlank() && !isPlaceholder(l) } } },
-                    )?.get("list")?.forEach { rows.add(it) }
+            // 2) Movies: resourceDetectors in subject detail
+            if (season == 0) {
+                val detail = if (sid == id) main else MovieBoxApi.subject(sid)
+                detail?.get("resourceDetectors")?.forEach { det ->
+                    sendSubs(det["extCaptions"])
+                    det["resolutionList"]?.toList()?.amap { r ->
+                        val rid = r["resourceId"]?.asText()
+                        rid?.let { resourceIds.add(it) }
+                        val res = r["resolution"]?.asInt()
+                        val link = r["resourceLink"]?.asText()
+                        val real = if (!isPlaceholder(link)) link else rid?.let { realLink(sid, it) }
+                        real?.let { send(it, res, linkType(it, null)) }
+                    }
                 }
-            rows.amap { r ->
-                sendSubs(r["extCaptions"])
-                val rid = r["resourceId"]?.asText()
-                val res = r["resolution"]?.asInt()
-                val link = r["resourceLink"]?.asText()
-                val real = when {
-                    !isPlaceholder(link) -> link
-                    rid != null -> session.find(
-                        { viewer -> MovieBoxApi.resourcePositionV2(sid, rid, viewer) },
-                        { d -> (d?.get("list")?.firstOrNull()?.get("resourceLink")?.asText() ?: "").let { l -> l.isNotBlank() && !isPlaceholder(l) } },
-                    )?.get("list")?.firstOrNull()?.get("resourceLink")?.asText()?.takeIf { !isPlaceholder(it) }
-                    else -> null
-                }
-                real?.let { send(it, res, linkType(it, null)) }
             }
 
-            // 3) External subtitles
-            rows.firstOrNull { !it["resourceId"]?.asText().isNullOrBlank() }?.get("resourceId")?.asText()?.let { rid ->
+            // 3) Series (and movies with no detector): resource list + resource-position
+            if (season > 0 || resourceIds.isEmpty()) {
+                findResources(sid, season, episode).amap { r ->
+                    val rid = r["resourceId"]?.asText() ?: return@amap
+                    resourceIds.add(rid)
+                    sendSubs(r["extCaptions"])
+                    val link = r["resourceLink"]?.asText()
+                    val real = if (!isPlaceholder(link)) link else realLink(sid, rid)
+                    real?.let { send(it, r["resolution"]?.asInt(), linkType(it, null)) }
+                }
+            }
+
+            // 4) External subtitles
+            resourceIds.firstOrNull()?.let { rid ->
                 sendSubs(MovieBoxApi.extCaptions(sid, rid, episode)?.get("extCaptions"))
             }
         }
@@ -424,7 +414,36 @@ class MovieBoxProvider : MainAPI() {
         else -> INFER_TYPE
     }
 
-    /** Anti-piracy bypass: resource-position/v2 returns the real signed mp4 of a row. (Inline in loadLinks now.) */
+    /** Anti-piracy bypass: resource-position returns the real signed mp4. */
+    private suspend fun realLink(sid: String, resourceId: String): String? =
+        MovieBoxApi.resourcePosition(sid, resourceId)?.get("list")?.firstOrNull()?.get("resourceLink")?.asText()
+            ?.takeIf { !isPlaceholder(it) }
+
+    /** One resource per resolution for this episode. The list ignores "se" and orders every season together. */
+    private suspend fun findResources(sid: String, season: Int, episode: Int): List<JsonNode> {
+        val seasons = MovieBoxApi.seasonInfo(sid)?.get("seasons")?.toList() ?: emptyList()
+        val resolutions = seasons.flatMap { s -> s["resolutions"]?.mapNotNull { it["resolution"]?.asInt() } ?: emptyList() }
+            .toSet().ifEmpty { setOf(360, 480, 720, 1080) }
+        fun matches(r: JsonNode, res: Int) = r["resolution"]?.asInt() == res &&
+                (season == 0 || (r["se"]?.asInt() == season && r["ep"]?.asInt() == episode))
+
+        return resolutions.toList().amap { res ->
+            var index = 0
+            seasons.forEach { s ->
+                if ((s["se"]?.asInt() ?: 0) < season)
+                    index += s["resolutions"]?.firstOrNull { it["resolution"]?.asInt() == res }?.get("epNum")?.asInt() ?: 0
+            }
+            index += episode.coerceAtLeast(1)
+            MovieBoxApi.resourceList(sid, season, episode, index, 1, res)?.get("list")?.firstOrNull()
+                ?.takeIf { matches(it, res) }?.let { return@amap it }
+            for (page in 1..30) {
+                val list = MovieBoxApi.resourceList(sid, season, episode, page, 20, res)?.get("list") ?: break
+                list.firstOrNull { matches(it, res) }?.let { return@amap it }
+                if (list.size() < 20) break
+            }
+            null
+        }.filterNotNull()
+    }
 
     /**
      * MP4 on the CDN comes with an unquoted Content-Disposition filename; a title with a comma makes Cronet fail
