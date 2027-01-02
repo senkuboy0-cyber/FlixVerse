@@ -86,27 +86,6 @@
         "fileHash": "sha256-1ee85dfe89ea492a6e20cf0623eef34245b1f480f9a6ac4e33e53f9288f0e798"
     },
     {
-        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/DramaNest.cs3",
-        "status": 1,
-        "version": 1,
-        "name": "DramaNest",
-        "internalName": "DramaNest",
-        "authors": [
-            "senkuboy0-cyber"
-        ],
-        "description": "K-Drama & C-Drama movies and series (fully TMDB based, multi-language embed servers)",
-        "fileSize": 128972,
-        "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixVerse",
-        "language": "ko",
-        "tvTypes": [
-            "Movie",
-            "TvSeries"
-        ],
-        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/refs/heads/main/DramaNest/icon.png",
-        "apiVersion": 1,
-        "fileHash": "sha256-05907820ed015bb430d1a4306f6a75682438376709e2d0f8726075a658d97048"
-    },
-    {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixVerse/builds/Einthusan.cs3",
         "status": 1,
         "version": 3,
